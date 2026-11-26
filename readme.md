@@ -65,6 +65,90 @@ The baked mesh and textures are saved inside the asset. Re-bake whenever the cli
 
 If a texture is too small, the bake stops and the console tells you how much space it needs.
 
+### What the bake produces
+
+The bake saves five sub-assets inside the `BakedGPUAnimation`: a copy of the mesh, and four textures. All four textures are square, uncompressed `RGBAFloat` (16 bytes per texel), with point filtering and no mipmaps. That makes each texel an exact value the shaders read directly, never a filtered blend.
+
+Every texture is used as one long list of texels, filled row by row:
+
+```
+index → texel (index % size, index / size)
+
+  0   1   2   3  …  size-1
+size …                       ← row 1
+…
+```
+
+#### Bone lookup and bone weight textures: one texel per vertex
+
+These two textures describe how each vertex is attached to the skeleton. Texel `i` belongs to vertex `i` of the baked mesh. The shader finds it from `SV_VertexID`.
+
+| Texture | R | G | B | A |
+| --- | --- | --- | --- | --- |
+| **BoneLookupTexture** | bone index 0 | bone index 1 | bone index 2 | bone index 3 |
+| **BoneWeightTexture** | weight 0 | weight 1 | weight 2 | weight 3 |
+
+Both match the four bone influences in the mesh's `boneWeights`. Bone indices follow the order of the `SkinnedMeshRenderer`'s `bones` array.
+
+#### Bone mask texture: one texel per (clip, bone)
+
+```
+index = clip × boneCount + bone
+```
+
+**R** is `1` if the clip may move that bone and `0` if its `AvatarMask` turns the bone off. G, B and A are unused. A clip without a mask has every bone set to `1`, and so does any bone the mask doesn't list.
+
+#### Transform texture: one matrix per (frame, bone)
+
+This texture holds the animation itself: every bone's matrix for every baked frame of every clip.
+
+Each matrix takes **4 texels stacked vertically**, one per matrix row. So the texture is read as bands 4 texels tall:
+
+```
+matrix = globalFrame × boneCount + bone
+x      = matrix % size
+y      = (matrix / size) × 4
+
+        x →
+y      ┌──────┬──────┬──────┬─
+       │ m0   │ m1   │ m2   │ …   row 0 of each matrix
+y + 1  │      │      │      │     row 1
+y + 2  │      │      │      │     row 2
+y + 3  │      │      │      │     row 3 (always 0,0,0,1, not read)
+       ├──────┼──────┼──────┼─
+       │ next band of matrices …
+```
+
+Each matrix is the bone's world transform multiplied by its bind pose. Applied to a vertex in the baked mesh's bind pose, it moves the vertex to where that bone puts it in that frame.
+
+Clips are packed back to back, in the order they appear in **Configs**:
+
+```
+globalFrame:  0 ……… 29 | 30 ……………… 74 | 75 …
+              clip 0    | clip 1         | clip 2
+```
+
+Each clip's start and length are stored in **Clip Meta Data**:
+
+| Field | Meaning |
+| --- | --- |
+| `StartFrame` | The clip's first global frame. |
+| `FrameCount` | `ceil(clip length × frame rate)`. |
+| `LengthSeconds` | `FrameCount / frame rate`, for working out normalised time. |
+| `Loop` | Copied from the clip's **Loop Time**. |
+
+Looping clips are sampled without their final frame, which matches the first. Playback wraps from the last baked frame straight back to the first, so there's no hitch at the loop point. Other clips do include their final frame, and playback holds it at the end. Either way, the GPU blends smoothly between the two nearest baked frames.
+
+#### Sizing the textures
+
+Each transform texel holds a quarter of a matrix, so:
+
+```
+frames that fit = size² ÷ 4 ÷ boneCount
+```
+
+For example, a **128 × 128** transform texture with a **30-bone** skeleton fits 136 frames: about 4.5 seconds of animation at 30 fps across all clips, using 256 KB. Doubling the size to 256 fits four times as much. The default **16 × 16** mask texture fits 256 (clip, bone) pairs, which is 8 clips for a 30-bone skeleton.
+
 ---
 
 ## 2. Draw instances
