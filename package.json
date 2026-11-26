@@ -1,0 +1,11 @@
+{
+  "name": "bap.vat",
+  "version": "1.0.0",
+  "displayName": "BAP VAT",
+  "description": "Baked GPU animation (vertex animation textures). Bakes skinned mesh clips into bone matrix textures and draws many instances with GPU skinning, blending up to eight masked animation slots per instance.",
+  "unity": "6000.0",
+  "author": {
+    "name": "BAP",
+    "url": "https://github.com/BAPHQ/bap.vat"
+  }
+}

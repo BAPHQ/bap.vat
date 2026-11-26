@@ -1,0 +1,98 @@
+// Blends each instance's eight animation slots per bone, once per frame, so every pass of the skinner shaders only
+// reads four finished matrices per vertex. Dispatched by GPUSkinner.Render: one thread per (instance, bone).
+#pragma kernel BlendBones
+
+#include "GPUSkinner_Common.hlsl"
+
+StructuredBuffer<GPUSkinnerInstance> instance_data;
+// Per baked clip: x = start frame, y = frame count, z = 1 if it loops
+StructuredBuffer<float4> clip_data;
+RWStructuredBuffer<GPUSkinnerBone> bone_matrices;
+
+// Bone matrices per baked frame (four rows of texels each), and per clip bone masks (BakedGPUAnimation)
+Texture2D<float4> transform_tex;
+Texture2D<float4> bone_mask_tex;
+
+uint instance_count;
+uint bone_count;
+uint transform_tex_size;
+uint mask_tex_size;
+
+float GetBoneMask(uint bone, uint clip)
+{
+    uint index = clip * bone_count + bone;
+    return bone_mask_tex.Load(int3(index % mask_tex_size, index / mask_tex_size, 0)).r;
+}
+
+float3x4 GetFrameMatrix(uint bone, uint globalFrame)
+{
+    uint index = globalFrame * bone_count + bone;
+    int x = index % transform_tex_size;
+    int y = (index / transform_tex_size) * 4;
+    return float3x4(
+        transform_tex.Load(int3(x, y, 0)),
+        transform_tex.Load(int3(x, y + 1, 0)),
+        transform_tex.Load(int3(x, y + 2, 0)));
+}
+
+// Blends the two baked frames either side of the time. A loop's frames stop short of its end pose (the first frame
+// again), so its last frame blends into its first; other clips end on their end pose and hold it.
+float3x4 GetBoneMatrix(uint bone, uint clip, float time)
+{
+    float4 data = clip_data[clip];
+    float frameCount = data.y;
+    bool loop = data.z > 0.5;
+    float position = time * (loop ? frameCount : frameCount - 1.0);
+    float frame = min(floor(position), frameCount - 1.0);
+    float next = frame + 1.0;
+    next = loop ? (next >= frameCount ? 0.0 : next) : min(next, frameCount - 1.0);
+    float t = saturate(position - frame);
+
+    uint start = (uint)data.x;
+    return lerp(GetFrameMatrix(bone, start + (uint)frame), GetFrameMatrix(bone, start + (uint)next), t);
+}
+
+[numthreads(64, 1, 1)]
+void BlendBones(uint3 id : SV_DispatchThreadID)
+{
+    uint instanceIndex = id.x / bone_count;
+    uint bone = id.x % bone_count;
+
+    if (instanceIndex >= instance_count)
+    {
+        return;
+    }
+
+    GPUSkinnerInstance instance = instance_data[instanceIndex];
+    float3x4 blended = 0;
+    float remaining = 1.0;
+
+    // Slots blend in reverse order (7 → 0): higher slots override lower ones by their mask and weight
+    [unroll]
+    for (int i = 7; i >= 0; i--)
+    {
+        float weight = instance.weight[i >> 2][i & 3];
+
+        if (weight > 0.001)
+        {
+            uint clip = (uint)instance.index[i >> 2][i & 3];
+            float influence = weight * GetBoneMask(bone, clip);
+            float w = influence * remaining;
+
+            if (w > 0.001)
+            {
+                blended += GetBoneMatrix(bone, clip, instance.time[i >> 2][i & 3]) * w;
+            }
+
+            remaining *= 1.0 - influence;
+        }
+    }
+
+    float3x4 world = mul((float3x4)instance.objectToWorld, float4x4(blended[0], blended[1], blended[2], float4(0, 0, 0, 1)));
+
+    GPUSkinnerBone output;
+    output.row0 = world[0];
+    output.row1 = world[1];
+    output.row2 = world[2];
+    bone_matrices[instanceIndex * bone_count + bone] = output;
+}
