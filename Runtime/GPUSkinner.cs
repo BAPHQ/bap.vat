@@ -11,6 +11,9 @@ namespace BAP.VAT
     public sealed class GPUSkinner : IDisposable
     {
         public const string KERNEL = "BlendBones";
+        public const string SHAPE_KERNEL = "BlendShapes";
+        // Declared by materials that support blend shapes: #pragma multi_compile_local _ BAP_VAT_BLENDSHAPES
+        public const string BLEND_SHAPES_KEYWORD = "BAP_VAT_BLENDSHAPES";
 
         private const int THREAD_GROUP_SIZE = 64;
         private const int CLIP_STRIDE = 16;
@@ -26,19 +29,30 @@ namespace BAP.VAT
         private static readonly int BONE_COUNT = Shader.PropertyToID("bone_count");
         private static readonly int TRANSFORM_TEX_SIZE = Shader.PropertyToID("transform_tex_size");
         private static readonly int MASK_TEX_SIZE = Shader.PropertyToID("mask_tex_size");
+        private static readonly int SHAPE_WEIGHT_TEX = Shader.PropertyToID("shape_weight_tex");
+        private static readonly int SHAPE_WEIGHTS = Shader.PropertyToID("shape_weights");
+        private static readonly int SHAPE_COUNT = Shader.PropertyToID("shape_count");
+        private static readonly int SHAPE_WEIGHT_TEX_SIZE = Shader.PropertyToID("shape_weight_tex_size");
 
         // Material properties
         private static readonly int BONE_LOOKUP_TEX = Shader.PropertyToID("bone_lookup_tex");
         private static readonly int BONE_WEIGHT_TEX = Shader.PropertyToID("bone_weight_tex");
         private static readonly int BONE_TEX_SIZE = Shader.PropertyToID("bone_tex_size");
+        private static readonly int SHAPE_RANGE_TEX = Shader.PropertyToID("shape_range_tex");
+        private static readonly int SHAPE_DELTA_TEX = Shader.PropertyToID("shape_delta_tex");
+        private static readonly int SHAPE_DELTA_TEX_SIZE = Shader.PropertyToID("shape_delta_tex_size");
 
         private readonly BakedGPUAnimation _animation;
         private readonly ComputeShader _blendShader;
         private readonly int _kernel;
+        private readonly int _shapeKernel;
+        private readonly int _shapeCount;
         private readonly RenderParams[] _renderParams;
         private GraphicsBuffer _instanceBuffer;
         private GraphicsBuffer _clipBuffer;
         private GraphicsBuffer _boneBuffer;
+        // Only when the asset baked blend shapes
+        private GraphicsBuffer _shapeWeightBuffer;
 
         public BakedGPUAnimation Animation => _animation;
         public int Capacity { get; }
@@ -49,6 +63,8 @@ namespace BAP.VAT
         public Material[] Materials { get; }
         // How far the mesh reaches from an instance's origin at scale 1, for draw bounds
         public float MeshReach { get; }
+        // Whether the asset baked blend shapes, and so whether the blend shape pass runs
+        public bool HasBlendShapes => _shapeCount > 0;
 
         public GPUSkinner(
             BakedGPUAnimation animation,
@@ -66,7 +82,8 @@ namespace BAP.VAT
             Mesh = UnityEngine.Object.Instantiate(animation.BakedMesh);
 
             var bounds = Mesh.bounds;
-            MeshReach = bounds.center.magnitude + bounds.extents.magnitude;
+            _shapeCount = animation.BlendShapeCount;
+            MeshReach = bounds.center.magnitude + bounds.extents.magnitude + (HasBlendShapes ? animation.BlendShapeReach : 0f);
 
             // Clip start frame, frame count and whether it loops
             var metaData = animation.MetaData;
@@ -74,13 +91,20 @@ namespace BAP.VAT
 
             for (var i = 0; i < metaData.Length; i++)
             {
-                clips[i] = new Vector4(metaData[i].StartFrame, metaData[i].FrameCount, metaData[i].Loop ? 1f : 0f, 0f);
+                clips[i] = new Vector4(metaData[i].StartFrame, metaData[i].FrameCount, metaData[i].Loop ? 1f : 0f,
+                    metaData[i].DrivesBlendShapes ? 1f : 0f);
             }
 
             _clipBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(clips.Length, 1), CLIP_STRIDE);
             _clipBuffer.SetData(clips);
             _instanceBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, GPUSkinnerInstance.STRIDE);
             _boneBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity * animation.BoneCount, BONE_STRIDE);
+
+            if (HasBlendShapes)
+            {
+                _shapeKernel = blendShader.FindKernel(SHAPE_KERNEL);
+                _shapeWeightBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity * _shapeCount, sizeof(float));
+            }
 
             Materials = new Material[materials.Length];
             _renderParams = new RenderParams[materials.Length];
@@ -94,6 +118,7 @@ namespace BAP.VAT
                 material.SetTexture(BONE_WEIGHT_TEX, animation.BoneWeightTexture);
                 material.SetInteger(BONE_TEX_SIZE, animation.BoneLookupTexture.width);
                 material.SetInteger(BONE_COUNT, animation.BoneCount);
+                SetupBlendShapes(material, animation);
                 Materials[i] = material;
 
                 _renderParams[i] = new RenderParams(material)
@@ -102,6 +127,38 @@ namespace BAP.VAT
                     receiveShadows = receiveShadows
                 };
             }
+        }
+
+        // Turns the blend shape variant on, and binds its data, only when there are blend shapes. Off, the shader compiles
+        // to the plain skinning variant and none of this is bound.
+        private void SetupBlendShapes(Material material, BakedGPUAnimation animation)
+        {
+            var keyword = material.shader.keywordSpace.FindKeyword(BLEND_SHAPES_KEYWORD);
+
+            if (!keyword.isValid)
+            {
+                if (HasBlendShapes)
+                {
+                    Debug.LogWarning($"{animation.name} has blend shapes, but shader {material.shader.name} doesn't " +
+                                     $"declare {BLEND_SHAPES_KEYWORD}, so they won't show. Add: " +
+                                     $"#pragma multi_compile_local _ {BLEND_SHAPES_KEYWORD}");
+                }
+
+                return;
+            }
+
+            material.SetKeyword(keyword, HasBlendShapes);
+
+            if (!HasBlendShapes)
+            {
+                return;
+            }
+
+            material.SetBuffer(SHAPE_WEIGHTS, _shapeWeightBuffer);
+            material.SetTexture(SHAPE_RANGE_TEX, animation.ShapeRangeTexture);
+            material.SetTexture(SHAPE_DELTA_TEX, animation.ShapeDeltaTexture);
+            material.SetInteger(SHAPE_DELTA_TEX_SIZE, animation.ShapeDeltaTexture.width);
+            material.SetInteger(SHAPE_COUNT, _shapeCount);
         }
 
         // Turns the URP passes a skinned material doesn't need off, they each cost a skinning pass per instance
@@ -146,6 +203,17 @@ namespace BAP.VAT
             _blendShader.SetInt(MASK_TEX_SIZE, _animation.BoneMaskTexture.width);
             _blendShader.Dispatch(_kernel, (count * boneCount + THREAD_GROUP_SIZE - 1) / THREAD_GROUP_SIZE, 1, 1);
 
+            if (HasBlendShapes)
+            {
+                _blendShader.SetBuffer(_shapeKernel, INSTANCE_DATA, _instanceBuffer);
+                _blendShader.SetBuffer(_shapeKernel, CLIP_DATA, _clipBuffer);
+                _blendShader.SetBuffer(_shapeKernel, SHAPE_WEIGHTS, _shapeWeightBuffer);
+                _blendShader.SetTexture(_shapeKernel, SHAPE_WEIGHT_TEX, _animation.ShapeWeightTexture);
+                _blendShader.SetInt(SHAPE_COUNT, _shapeCount);
+                _blendShader.SetInt(SHAPE_WEIGHT_TEX_SIZE, _animation.ShapeWeightTexture.width);
+                _blendShader.Dispatch(_shapeKernel, (count * _shapeCount + THREAD_GROUP_SIZE - 1) / THREAD_GROUP_SIZE, 1, 1);
+            }
+
             for (var i = 0; i < _renderParams.Length; i++)
             {
                 _renderParams[i].worldBounds = worldBounds;
@@ -158,6 +226,8 @@ namespace BAP.VAT
             _instanceBuffer?.Release();
             _clipBuffer?.Release();
             _boneBuffer?.Release();
+            _shapeWeightBuffer?.Release();
+            _shapeWeightBuffer = null;
             _instanceBuffer = null;
             _clipBuffer = null;
             _boneBuffer = null;

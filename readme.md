@@ -8,6 +8,7 @@ BAP VAT bakes a skinned mesh's animations into textures once in the editor. At r
 - **Blend up to 8 clips per instance:** for example, walk on the legs while attacking with the arms.
 - **Mask by bone:** use a Unity `AvatarMask` to limit a clip to part of the body.
 - **One draw call per material:** every instance is drawn together.
+- **Blend shapes from clips (optional):** facial animation and other blend shape curves play back on the GPU too. Off by default, and free when off.
 - **CPU pose sampling:** read any instance's pose back, for example to hand it to a ragdoll.
 - **No dependencies:** works with any render pipeline that supports compute shaders.
 
@@ -62,6 +63,7 @@ The baked mesh and textures are saved inside the asset. Re-bake whenever the cli
 | **Bone Texture Size** | Must fit one texel per vertex: `size × size ≥ vertex count`. |
 | **Mask Texture Size** | Must fit `clips × bones`. |
 | **Transform Texture Size** | Must fit `total frames × bones × 4`. |
+| **Bake Blend Shapes** | Also bake the clips' blend shape curves. See [Blend shapes](#blend-shapes). |
 
 If a texture is too small, the bake stops and the console tells you how much space it needs.
 
@@ -149,6 +151,18 @@ frames that fit = size² ÷ 4 ÷ boneCount
 
 For example, a **128 × 128** transform texture with a **30-bone** skeleton fits 136 frames: about 4.5 seconds of animation at 30 fps across all clips, using 256 KB. Doubling the size to 256 fits four times as much. The default **16 × 16** mask texture fits 256 (clip, bone) pairs, which is 8 clips for a 30-bone skeleton.
 
+#### Blend shape textures (only with Bake Blend Shapes)
+
+Only the blend shapes that some clip animates are baked, renumbered `0 … n-1` in `BlendShapeNames` order. These three textures are sized automatically to the smallest square that fits.
+
+| Texture | Layout |
+| --- | --- |
+| **ShapeRangeTexture** | One texel per vertex, same layout as the bone textures. **R** = first entry in the delta list, **G** = how many entries. |
+| **ShapeDeltaTexture** | Three texels per entry: (position delta, shape index), normal delta, tangent delta. A vertex only has entries for the shapes that move it. |
+| **ShapeWeightTexture** | Each shape's weight per baked frame, four per texel: `index = globalFrame × shapeCount + shape`, texel `index / 4`, channel `index % 4`. |
+
+Weights are stored so that `1` is the shape at full strength (Unity's `100`). Only a shape's last frame is baked: shapes with in-between frames get a warning and play back linearly.
+
 ---
 
 ## 2. Draw instances
@@ -229,9 +243,33 @@ instance.SetSlot(1, attackClip, attackTime, 1f); // baked with an upper body mas
 
 The legs keep walking while the arms attack.
 
+### Blend shapes
+
+Turn on **Bake Blend Shapes** and bake. Any clip with `blendShape.*` curves on the `SkinnedMeshRenderer` now drives the blend shapes when it plays in a slot.
+
+- **Slots blend the same way as bones.** Higher slots override lower ones by weight. A clip that doesn't animate blend shapes is masked out of them completely. So an upper body attack layered over a facial clip leaves the face alone.
+- **A clip that animates blend shapes owns all of them.** Shapes it doesn't animate fall back to 0 (the rest shape) while it plays at full weight.
+- **Ignore Blend Shapes** on a config entry masks a clip out of the blend shapes even if it animates them.
+
+Your material's shader needs one extra line to get blend shapes:
+
+```hlsl
+#pragma multi_compile_local _ BAP_VAT_BLENDSHAPES
+```
+
+`SkinVertex` applies the shapes itself, so nothing else in the shader changes. `GPUSkinner` turns the keyword on only when the asset baked blend shapes, and logs a warning if the asset has shapes but the shader doesn't declare it.
+
+**When it's off, it costs nothing.** With the setting off, or no clip animating a blend shape, no blend shape data is baked, the extra compute pass never runs, and the shader compiles to exactly the plain skinning code. The baked mesh drops its own copy of the blend shapes either way, since the shaders read the baked deltas.
+
+**When it's on,** there is one extra compute dispatch per frame (one thread per instance per shape), plus a short loop per vertex that only visits the shapes that move that vertex. Body vertices no shape touches cost one extra texel read.
+
+`MeshReach` includes how far the blend shapes can push a vertex, so bounds built from it stay safe.
+
 ### Reading a pose on the CPU
 
 `BakedGPUAnimation.SampleBones(instance, matrices)` works out the same pose the GPU draws, as a world space skinning matrix per bone. Use it to hand a pose to a ragdoll or to attach objects to bones.
+
+`BakedGPUAnimation.SampleBlendShapes(instance, weights)` does the same for blend shape weights, in `BlendShapeNames` order.
 
 ### Turning off unused passes
 
@@ -285,6 +323,7 @@ The package doesn't include a ready-made material shader, so you can match your 
 | `InstanceCustom(instanceID)` | The instance's `Custom` vector, free for your own data such as hit flash, dissolve or tint. |
 | `InstanceSeed(instanceID)` | A stable random value per instance, from its position. |
 | `InstanceObjectToWorld(instanceID)` | The instance's transform. |
+| `InstanceBlendShapeWeight(instanceID, shape)` | The instance's blended weight for a baked shape. Only with `BAP_VAT_BLENDSHAPES`. |
 
 ---
 
@@ -293,6 +332,7 @@ The package doesn't include a ready-made material shader, so you can match your 
 - **4 bone influences per vertex**, the same as Unity's default skinning.
 - **8 animation slots per instance.**
 - **Uniform scale only:** non-uniform scale will skew the normals.
+- **Blend shapes:** only shapes on the target `SkinnedMeshRenderer` that clips animate, and only each shape's last frame.
 - **Compute shaders required**, at shader model 4.5.
 
 ---
@@ -305,6 +345,6 @@ The package doesn't include a ready-made material shader, so you can match your 
 | `Runtime/GPUSkinner.cs` | The runtime renderer: buffers, blending and drawing. |
 | `Runtime/GPUSkinnerInstance.cs` | Per-instance data: transform, 8 slots and `Custom`. |
 | `Runtime/Shaders/GPUSkinner.hlsl` | Include this in your shaders. |
-| `Runtime/Shaders/GPUSkinner_Blend.compute` | Blends each instance's clips into bone matrices. |
+| `Runtime/Shaders/GPUSkinner_Blend.compute` | Blends each instance's clips into bone matrices, and blend shape weights when baked. |
 | `Runtime/Shaders/GPUSkinner_Common.hlsl` | Data layouts shared by the shaders. |
 | `Editor/BakedGPUAnimationEditor.cs` | The inspector with the **Bake** button. |

@@ -1,11 +1,14 @@
-// Blends each instance's eight animation slots per bone, once per frame, so every pass of the skinner shaders only
-// reads four finished matrices per vertex. Dispatched by GPUSkinner.Render: one thread per (instance, bone).
+// Blends each instance's eight animation slots once per frame, so every pass of the skinner shaders only reads finished
+// results. Dispatched by GPUSkinner.Render:
+//   BlendBones:  one thread per (instance, bone), always.
+//   BlendShapes: one thread per (instance, blend shape), only when the asset baked blend shapes.
 #pragma kernel BlendBones
+#pragma kernel BlendShapes
 
 #include "GPUSkinner_Common.hlsl"
 
 StructuredBuffer<GPUSkinnerInstance> instance_data;
-// Per baked clip: x = start frame, y = frame count, z = 1 if it loops
+// Per baked clip: x = start frame, y = frame count, z = 1 if it loops, w = 1 if it drives blend shapes
 StructuredBuffer<float4> clip_data;
 RWStructuredBuffer<GPUSkinnerBone> bone_matrices;
 
@@ -13,10 +16,33 @@ RWStructuredBuffer<GPUSkinnerBone> bone_matrices;
 Texture2D<float4> transform_tex;
 Texture2D<float4> bone_mask_tex;
 
+// Blend shape weights per baked frame, four (frame, shape) pairs per texel, and the blended weight per (instance, shape)
+Texture2D<float4> shape_weight_tex;
+RWStructuredBuffer<float> shape_weights;
+
 uint instance_count;
 uint bone_count;
 uint transform_tex_size;
 uint mask_tex_size;
+uint shape_count;
+uint shape_weight_tex_size;
+
+// The two global frames either side of the time, and how far between them. A loop's frames stop short of its end pose
+// (the first frame again), so its last frame blends into its first; other clips end on their end pose and hold it.
+void GetFramePair(float4 data, float time, out uint frameA, out uint frameB, out float t)
+{
+    float frameCount = data.y;
+    bool loop = data.z > 0.5;
+    float position = time * (loop ? frameCount : frameCount - 1.0);
+    float frame = min(floor(position), frameCount - 1.0);
+    float next = frame + 1.0;
+    next = loop ? (next >= frameCount ? 0.0 : next) : min(next, frameCount - 1.0);
+    t = saturate(position - frame);
+
+    uint start = (uint)data.x;
+    frameA = start + (uint)frame;
+    frameB = start + (uint)next;
+}
 
 float GetBoneMask(uint bone, uint clip)
 {
@@ -35,21 +61,19 @@ float3x4 GetFrameMatrix(uint bone, uint globalFrame)
         transform_tex.Load(int3(x, y + 2, 0)));
 }
 
-// Blends the two baked frames either side of the time. A loop's frames stop short of its end pose (the first frame
-// again), so its last frame blends into its first; other clips end on their end pose and hold it.
 float3x4 GetBoneMatrix(uint bone, uint clip, float time)
 {
-    float4 data = clip_data[clip];
-    float frameCount = data.y;
-    bool loop = data.z > 0.5;
-    float position = time * (loop ? frameCount : frameCount - 1.0);
-    float frame = min(floor(position), frameCount - 1.0);
-    float next = frame + 1.0;
-    next = loop ? (next >= frameCount ? 0.0 : next) : min(next, frameCount - 1.0);
-    float t = saturate(position - frame);
+    uint frameA, frameB;
+    float t;
+    GetFramePair(clip_data[clip], time, frameA, frameB, t);
+    return lerp(GetFrameMatrix(bone, frameA), GetFrameMatrix(bone, frameB), t);
+}
 
-    uint start = (uint)data.x;
-    return lerp(GetFrameMatrix(bone, start + (uint)frame), GetFrameMatrix(bone, start + (uint)next), t);
+float GetFrameShapeWeight(uint shape, uint globalFrame)
+{
+    uint index = globalFrame * shape_count + shape;
+    uint texel = index >> 2;
+    return shape_weight_tex.Load(int3(texel % shape_weight_tex_size, texel / shape_weight_tex_size, 0))[index & 3];
 }
 
 [numthreads(64, 1, 1)]
@@ -95,4 +119,48 @@ void BlendBones(uint3 id : SV_DispatchThreadID)
     output.row1 = world[1];
     output.row2 = world[2];
     bone_matrices[instanceIndex * bone_count + bone] = output;
+}
+
+// Same slot blend as BlendBones, but a clip's mask is all or nothing: it either drives the blend shapes or leaves them
+// to the slots below. Whatever weight no slot claims falls back to 0, the mesh's rest shape.
+[numthreads(64, 1, 1)]
+void BlendShapes(uint3 id : SV_DispatchThreadID)
+{
+    uint instanceIndex = id.x / shape_count;
+    uint shape = id.x % shape_count;
+
+    if (instanceIndex >= instance_count)
+    {
+        return;
+    }
+
+    GPUSkinnerInstance instance = instance_data[instanceIndex];
+    float blended = 0;
+    float remaining = 1.0;
+
+    [unroll]
+    for (int i = 7; i >= 0; i--)
+    {
+        float weight = instance.weight[i >> 2][i & 3];
+
+        if (weight > 0.001)
+        {
+            uint clip = (uint)instance.index[i >> 2][i & 3];
+            float4 data = clip_data[clip];
+            float influence = weight * data.w;
+            float w = influence * remaining;
+
+            if (w > 0.001)
+            {
+                uint frameA, frameB;
+                float t;
+                GetFramePair(data, instance.time[i >> 2][i & 3], frameA, frameB, t);
+                blended += lerp(GetFrameShapeWeight(shape, frameA), GetFrameShapeWeight(shape, frameB), t) * w;
+            }
+
+            remaining *= 1.0 - influence;
+        }
+    }
+
+    shape_weights[instanceIndex * shape_count + shape] = blended;
 }

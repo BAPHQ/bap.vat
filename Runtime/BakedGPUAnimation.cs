@@ -24,6 +24,9 @@ namespace BAP.VAT
         [SerializeField, Range(1, 512)] private int _boneTextureSize = 128;
         [SerializeField, Range(1, 32)] private int _maskTextureSize = 16;
         [SerializeField, Range(1, 4096)] private int _transformTextureSize = 128;
+        [Tooltip("Bake the blend shape curves in the clips. Off, or when no clip animates a blend shape, nothing extra is " +
+                 "baked, stored or run at draw time")]
+        [SerializeField] private bool _bakeBlendShapes;
         [SerializeField] private Mesh _bakedMesh;
         [SerializeField] private Texture2D _boneLookupTexture;
         [SerializeField] private Texture2D _boneWeightTexture;
@@ -31,12 +34,19 @@ namespace BAP.VAT
         [SerializeField] private Texture2D _transformTexture;
         [SerializeField] private int _boneCount;
         [SerializeField] private ClipMetaData[] _clipMetaData;
+        [SerializeField] private Texture2D _shapeRangeTexture;
+        [SerializeField] private Texture2D _shapeDeltaTexture;
+        [SerializeField] private Texture2D _shapeWeightTexture;
+        [SerializeField] private string[] _blendShapeNames;
+        [SerializeField] private float _blendShapeReach;
 
         [Serializable]
         public class AnimationConfig
         {
             public AnimationClip Clip;
             public AvatarMask Mask;
+            [Tooltip("Leave the blend shapes to lower slots even if this clip animates them")]
+            public bool IgnoreBlendShapes;
         }
 
         [Serializable]
@@ -48,6 +58,8 @@ namespace BAP.VAT
             public float LengthSeconds;
             // Looping clips are sampled without their end pose, so the shader blends their last frame into the first
             public bool Loop;
+            // Animates blend shapes (and isn't set to ignore them): while playing it owns every baked shape, by its weight
+            public bool DrivesBlendShapes;
         }
         public AnimationConfig[] Configs
         {
@@ -87,6 +99,39 @@ namespace BAP.VAT
         public ClipMetaData[] MetaData
         {
             get => _clipMetaData;
+        }
+
+        // Baked blend shapes: only the ones some clip animates, in this order (the shader's compact shape index).
+        // Empty when blend shapes weren't baked, and then the textures below are null.
+        public int BlendShapeCount
+        {
+            get => _blendShapeNames?.Length ?? 0;
+        }
+
+        public string[] BlendShapeNames
+        {
+            get => _blendShapeNames;
+        }
+
+        public Texture2D ShapeRangeTexture
+        {
+            get => _shapeRangeTexture;
+        }
+
+        public Texture2D ShapeDeltaTexture
+        {
+            get => _shapeDeltaTexture;
+        }
+
+        public Texture2D ShapeWeightTexture
+        {
+            get => _shapeWeightTexture;
+        }
+
+        // How much further blend shapes can push a vertex at full weight, for draw bounds
+        public float BlendShapeReach
+        {
+            get => _blendShapeReach;
         }
 
         public bool TryGetClipMetaData(AnimationClip clip, out ClipMetaData metaData)
@@ -159,6 +204,69 @@ namespace BAP.VAT
             }
         }
 
+        // The CPU side of GPUSkinner_Blend's BlendShapes for one instance: its weight per baked blend shape, in
+        // BlendShapeNames order. Leaves weights untouched when no blend shapes were baked.
+        public void SampleBlendShapes(in GPUSkinnerInstance instance, float[] weights)
+        {
+            var shapeCount = BlendShapeCount;
+
+            if (shapeCount == 0)
+            {
+                return;
+            }
+
+            var data = _shapeWeightTexture.GetPixelData<Color>(0);
+
+            for (var shape = 0; shape < shapeCount; shape++)
+            {
+                var blended = 0f;
+                var remaining = 1f;
+
+                for (var slot = GPUSkinnerInstance.SLOT_COUNT - 1; slot >= 0; slot--)
+                {
+                    instance.GetSlot(slot, out var clip, out var time, out var weight);
+
+                    if (weight <= 0.001f)
+                    {
+                        continue;
+                    }
+
+                    var influence = _clipMetaData[clip].DrivesBlendShapes ? weight : 0f;
+                    var w = influence * remaining;
+
+                    if (w > 0.001f)
+                    {
+                        GetFramePair(_clipMetaData[clip], time, out var frameA, out var frameB, out var t);
+                        blended += Mathf.Lerp(GetFrameShapeWeight(data, shape, frameA), GetFrameShapeWeight(data, shape, frameB), t) * w;
+                    }
+
+                    remaining *= 1f - influence;
+                }
+
+                weights[shape] = blended;
+            }
+        }
+
+        // Four (frame, shape) weights per texel, like the shader's GetFrameShapeWeight
+        private float GetFrameShapeWeight(NativeArray<Color> data, int shape, int globalFrame)
+        {
+            var index = globalFrame * BlendShapeCount + shape;
+            return data[index >> 2][index & 3];
+        }
+
+        // The two global frames either side of the time and how far between them, like the shader's GetFramePair
+        private static void GetFramePair(ClipMetaData data, float time, out int frameA, out int frameB, out float t)
+        {
+            var frameCount = (float) data.FrameCount;
+            var position = time * (data.Loop ? frameCount : frameCount - 1f);
+            var frame = Mathf.Min(Mathf.Floor(position), frameCount - 1f);
+            var next = frame + 1f;
+            next = data.Loop ? next >= frameCount ? 0f : next : Mathf.Min(next, frameCount - 1f);
+            t = Mathf.Clamp01(position - frame);
+            frameA = data.StartFrame + (int) frame;
+            frameB = data.StartFrame + (int) next;
+        }
+
         // Adds the clip's bone matrix at the time, lerped between the baked frames either side like the shader's
         // GetBoneMatrix, at the weight
         private void AddClipMatrix(
@@ -171,16 +279,9 @@ namespace BAP.VAT
             ref Vector4 row1,
             ref Vector4 row2)
         {
-            var data = _clipMetaData[clip];
-            var frameCount = (float) data.FrameCount;
-            var position = time * (data.Loop ? frameCount : frameCount - 1f);
-            var frame = Mathf.Min(Mathf.Floor(position), frameCount - 1f);
-            var next = frame + 1f;
-            next = data.Loop ? next >= frameCount ? 0f : next : Mathf.Min(next, frameCount - 1f);
-            var t = Mathf.Clamp01(position - frame);
-
-            AddFrameRows(transforms, (data.StartFrame + (int) frame) * _boneCount + bone, weight * (1f - t), ref row0, ref row1, ref row2);
-            AddFrameRows(transforms, (data.StartFrame + (int) next) * _boneCount + bone, weight * t, ref row0, ref row1, ref row2);
+            GetFramePair(_clipMetaData[clip], time, out var frameA, out var frameB, out var t);
+            AddFrameRows(transforms, frameA * _boneCount + bone, weight * (1f - t), ref row0, ref row1, ref row2);
+            AddFrameRows(transforms, frameB * _boneCount + bone, weight * t, ref row0, ref row1, ref row2);
         }
 
         // Four rows of texels per baked matrix, the top three hold the affine part
@@ -422,6 +523,16 @@ namespace BAP.VAT
 
             transformTexture.Apply();
 
+            if (!BakeBlendShapes(instance.transform, skinnedMeshRenderer, bakedMesh, totalFrameCount,
+                    out var shapeRangeTexture, out var shapeDeltaTexture, out var shapeWeightTexture))
+            {
+                DestroyImmediate(instance);
+                return;
+            }
+
+            // The shaders read the baked deltas instead, so the mesh's own copy would only cost memory
+            bakedMesh.ClearBlendShapes();
+
             DeleteAllSubAssets();
 
             SaveAsSubAsset(ref _boneLookupTexture, boneLookupTexture, "BoneLookupTexture");
@@ -430,9 +541,260 @@ namespace BAP.VAT
             SaveAsSubAsset(ref _transformTexture, transformTexture, "TransformTexture");
             SaveAsSubAsset(ref _bakedMesh, bakedMesh, "BakedMesh");
 
+            _shapeRangeTexture = null;
+            _shapeDeltaTexture = null;
+            _shapeWeightTexture = null;
+
+            if (BlendShapeCount > 0)
+            {
+                SaveAsSubAsset(ref _shapeRangeTexture, shapeRangeTexture, "ShapeRangeTexture");
+                SaveAsSubAsset(ref _shapeDeltaTexture, shapeDeltaTexture, "ShapeDeltaTexture");
+                SaveAsSubAsset(ref _shapeWeightTexture, shapeWeightTexture, "ShapeWeightTexture");
+            }
+
+            EditorUtility.SetDirty(this);
+            AssetDatabase.SaveAssets();
+
             DestroyImmediate(instance);
 
             Debug.Log("Baking complete! Assets saved.");
+        }
+
+        // Bakes the blend shapes the clips animate: their weights per baked frame, and their deltas as a sparse list per
+        // vertex. Sets each clip's DrivesBlendShapes and the blend shape outputs. Bakes nothing, and returns true, when
+        // blend shapes are off or no clip animates one. False on failure, already logged.
+        private bool BakeBlendShapes(
+            Transform root,
+            SkinnedMeshRenderer skinnedMeshRenderer,
+            Mesh mesh,
+            int totalFrameCount,
+            out Texture2D rangeTexture,
+            out Texture2D deltaTexture,
+            out Texture2D weightTexture)
+        {
+            rangeTexture = deltaTexture = weightTexture = null;
+            _blendShapeNames = Array.Empty<string>();
+            _blendShapeReach = 0f;
+
+            const string PREFIX = "blendShape.";
+            var rendererPath = GetTransformPathRelativeTo(root, skinnedMeshRenderer.transform);
+
+            // Each clip's curves by mesh blend shape index, null for clips that don't drive blend shapes
+            var clipCurves = new Dictionary<int, AnimationCurve>[_configs.Length];
+            var animated = new SortedSet<int>();
+
+            for (var i = 0; i < _configs.Length; i++)
+            {
+                _clipMetaData[i].DrivesBlendShapes = false;
+
+                if (!_bakeBlendShapes || _configs[i].IgnoreBlendShapes || mesh.blendShapeCount == 0)
+                {
+                    continue;
+                }
+
+                var curves = new Dictionary<int, AnimationCurve>();
+
+                foreach (var binding in AnimationUtility.GetCurveBindings(_configs[i].Clip))
+                {
+                    if (binding.type != typeof(SkinnedMeshRenderer) || binding.path != rendererPath ||
+                        !binding.propertyName.StartsWith(PREFIX, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var shapeName = binding.propertyName.Substring(PREFIX.Length);
+                    var shapeIndex = mesh.GetBlendShapeIndex(shapeName);
+
+                    if (shapeIndex < 0)
+                    {
+                        Debug.LogWarning($"{_configs[i].Clip.name} animates blend shape '{shapeName}', which the mesh doesn't have.");
+                        continue;
+                    }
+
+                    curves[shapeIndex] = AnimationUtility.GetEditorCurve(_configs[i].Clip, binding);
+                    animated.Add(shapeIndex);
+                }
+
+                if (curves.Count > 0)
+                {
+                    clipCurves[i] = curves;
+                    _clipMetaData[i].DrivesBlendShapes = true;
+                }
+            }
+
+            if (animated.Count == 0)
+            {
+                return true;
+            }
+
+            var shapes = new List<int>(animated);
+            var shapeCount = shapes.Count;
+            var vertexCount = mesh.vertexCount;
+
+            // Blend shape curves are 0-100 by convention, scaled so that 1 means the shape's last (full) frame. Only that
+            // frame is baked: in between frames would make each shape piecewise.
+            var frameWeights = new float[shapeCount];
+            var names = new string[shapeCount];
+
+            for (var c = 0; c < shapeCount; c++)
+            {
+                var frames = mesh.GetBlendShapeFrameCount(shapes[c]);
+                names[c] = mesh.GetBlendShapeName(shapes[c]);
+                frameWeights[c] = mesh.GetBlendShapeFrameWeight(shapes[c], frames - 1);
+
+                if (frames > 1)
+                {
+                    Debug.LogWarning($"Blend shape '{names[c]}' has {frames} frames, only its last is baked.");
+                }
+            }
+
+            // Weights: four (global frame, shape) pairs per texel
+            var weightCount = totalFrameCount * shapeCount;
+            var weightSize = SquareSize((weightCount + 3) / 4);
+
+            if (weightSize > SystemInfo.maxTextureSize)
+            {
+                Debug.LogError($"Blend shape weight texture overflow - needs {weightSize}, max {SystemInfo.maxTextureSize}");
+                return false;
+            }
+
+            var weights = new Color[weightSize * weightSize];
+
+            for (var i = 0; i < _configs.Length; i++)
+            {
+                var curves = clipCurves[i];
+
+                if (curves == null)
+                {
+                    continue; // Never read: the blend pass masks this clip out of the blend shapes
+                }
+
+                var meta = _clipMetaData[i];
+                var clipLength = _configs[i].Clip.length;
+                // The same sample times as the bone frames
+                var dt = meta.Loop ? clipLength / meta.FrameCount : clipLength / (meta.FrameCount - 1);
+
+                for (var j = 0; j < meta.FrameCount; j++)
+                {
+                    // A one frame clip has an infinite dt
+                    var time = j == 0 ? 0f : j * dt;
+
+                    for (var c = 0; c < shapeCount; c++)
+                    {
+                        // Shapes this clip doesn't animate rest at 0
+                        var value = curves.TryGetValue(shapes[c], out var curve) ? curve.Evaluate(time) / frameWeights[c] : 0f;
+                        var index = (meta.StartFrame + j) * shapeCount + c;
+                        var texel = weights[index >> 2];
+                        texel[index & 3] = value;
+                        weights[index >> 2] = texel;
+                    }
+                }
+            }
+
+            // Deltas: per vertex, the shapes that move it
+            var entries = new List<(int Shape, Vector3 Position, Vector3 Normal, Vector3 Tangent)>[vertexCount];
+            var deltaPositions = new Vector3[vertexCount];
+            var deltaNormals = new Vector3[vertexCount];
+            var deltaTangents = new Vector3[vertexCount];
+
+            for (var c = 0; c < shapeCount; c++)
+            {
+                mesh.GetBlendShapeFrameVertices(shapes[c], mesh.GetBlendShapeFrameCount(shapes[c]) - 1, deltaPositions,
+                    deltaNormals, deltaTangents);
+
+                for (var v = 0; v < vertexCount; v++)
+                {
+                    const float EPSILON = 1e-12f;
+
+                    if (deltaPositions[v].sqrMagnitude < EPSILON && deltaNormals[v].sqrMagnitude < EPSILON &&
+                        deltaTangents[v].sqrMagnitude < EPSILON)
+                    {
+                        continue;
+                    }
+
+                    (entries[v] ??= new List<(int Shape, Vector3 Position, Vector3 Normal, Vector3 Tangent)>()).Add((c, deltaPositions[v],
+                        deltaNormals[v], deltaTangents[v]));
+                }
+            }
+
+            var entryCount = 0;
+
+            for (var v = 0; v < vertexCount; v++)
+            {
+                entryCount += entries[v]?.Count ?? 0;
+            }
+
+            var deltaSize = SquareSize(Mathf.Max(entryCount * 3, 1));
+
+            if (deltaSize > SystemInfo.maxTextureSize)
+            {
+                Debug.LogError($"Blend shape delta texture overflow - needs {deltaSize}, max {SystemInfo.maxTextureSize}");
+                return false;
+            }
+
+            // Ranges share the bone textures' layout (one texel per vertex), the vertex count already fits
+            var ranges = new Color[_boneTextureSize * _boneTextureSize];
+            var deltas = new Color[deltaSize * deltaSize];
+            var entry = 0;
+
+            for (var v = 0; v < vertexCount; v++)
+            {
+                var list = entries[v];
+                var count = list?.Count ?? 0;
+                ranges[v] = new Color(entry, count, 0f, 0f);
+
+                if (list == null)
+                {
+                    continue;
+                }
+
+                var reach = 0f;
+
+                foreach (var (shape, position, normal, tangent) in list)
+                {
+                    deltas[entry * 3] = new Color(position.x, position.y, position.z, shape);
+                    deltas[entry * 3 + 1] = new Color(normal.x, normal.y, normal.z, 0f);
+                    deltas[entry * 3 + 2] = new Color(tangent.x, tangent.y, tangent.z, 0f);
+                    reach += position.magnitude;
+                    entry++;
+                }
+
+                _blendShapeReach = Mathf.Max(_blendShapeReach, reach);
+            }
+
+            rangeTexture = CreateDataTexture(_boneTextureSize, ranges);
+            deltaTexture = CreateDataTexture(deltaSize, deltas);
+            weightTexture = CreateDataTexture(weightSize, weights);
+            _blendShapeNames = names;
+
+            Debug.Log($"Baked {shapeCount} blend shapes: {entryCount} vertex deltas, {totalFrameCount} frames of weights.");
+            return true;
+        }
+
+        // Smallest square texture side holding the texel count
+        private static int SquareSize(int texels)
+        {
+            var size = Mathf.Max(1, Mathf.CeilToInt(Mathf.Sqrt(texels)));
+
+            while (size * size < texels)
+            {
+                size++;
+            }
+
+            return size;
+        }
+
+        private static Texture2D CreateDataTexture(int size, Color[] pixels)
+        {
+            var texture = new Texture2D(size, size, TextureFormat.RGBAFloat, false)
+            {
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp
+            };
+
+            texture.SetPixels(pixels);
+            texture.Apply();
+            return texture;
         }
 
         private void SaveAsSubAsset<T>(ref T field, T newAsset, string assetName) where T : Object

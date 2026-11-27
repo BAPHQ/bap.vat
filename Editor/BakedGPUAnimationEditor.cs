@@ -10,13 +10,14 @@ namespace BAP.VAT.Editor
         private static readonly string[] SETTINGS =
         {
             "_targetObject", "_configs", "_frameRate", "_lockRootBone", "_boneTextureSize", "_maskTextureSize",
-            "_transformTextureSize"
+            "_transformTextureSize", "_bakeBlendShapes"
         };
 
         private static readonly string[] OUTPUTS =
         {
             "_bakedMesh", "_boneLookupTexture", "_boneWeightTexture", "_boneMaskTexture", "_transformTexture",
-            "_boneCount", "_clipMetaData"
+            "_boneCount", "_clipMetaData", "_blendShapeNames", "_blendShapeReach", "_shapeRangeTexture",
+            "_shapeDeltaTexture", "_shapeWeightTexture"
         };
 
         public override void OnInspectorGUI()
