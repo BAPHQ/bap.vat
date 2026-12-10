@@ -33,6 +33,8 @@ namespace BAP.VAT
         private static readonly int SHAPE_WEIGHTS = Shader.PropertyToID("shape_weights");
         private static readonly int SHAPE_COUNT = Shader.PropertyToID("shape_count");
         private static readonly int SHAPE_WEIGHT_TEX_SIZE = Shader.PropertyToID("shape_weight_tex_size");
+        // GPUBonePool sets this on the shared compute shader, so the skinner clears it each dispatch
+        private static readonly int SKIP_UNWEIGHTED = Shader.PropertyToID("skip_unweighted");
 
         // Material properties
         private static readonly int BONE_LOOKUP_TEX = Shader.PropertyToID("bone_lookup_tex");
@@ -201,6 +203,7 @@ namespace BAP.VAT
             _blendShader.SetInt(BONE_COUNT, boneCount);
             _blendShader.SetInt(TRANSFORM_TEX_SIZE, _animation.TransformTexture.width);
             _blendShader.SetInt(MASK_TEX_SIZE, _animation.BoneMaskTexture.width);
+            _blendShader.SetInt(SKIP_UNWEIGHTED, 0);
             _blendShader.Dispatch(_kernel, (count * boneCount + THREAD_GROUP_SIZE - 1) / THREAD_GROUP_SIZE, 1, 1);
 
             if (HasBlendShapes)

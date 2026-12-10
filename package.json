@@ -1,8 +1,8 @@
 {
   "name": "bap.vat",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "displayName": "BAP VAT",
-  "description": "Baked GPU animation (vertex animation textures). Bakes skinned mesh clips into bone matrix textures and draws many instances with GPU skinning, blending up to eight masked animation slots per instance.",
+  "description": "Baked GPU animation (vertex animation textures). Bakes skinned mesh clips into bone matrix textures and draws many instances with GPU skinning, blending up to eight masked animation slots per instance. A skeleton bake and GPUBonePool pose many rigs into one global bone buffer that ordinary renderers skin from, with an aim constraint.",
   "unity": "6000.0",
   "author": {
     "name": "BAP",

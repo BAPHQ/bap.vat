@@ -9,7 +9,7 @@ namespace BAP.VAT.Editor
     {
         private static readonly string[] SETTINGS =
         {
-            "_targetObject", "_configs", "_frameRate", "_lockRootBone", "_boneTextureSize", "_maskTextureSize",
+            "_targetObject", "_skeletonRootPath", "_configs", "_frameRate", "_lockRootBone", "_boneTextureSize", "_maskTextureSize",
             "_transformTextureSize", "_bakeBlendShapes"
         };
 
@@ -17,7 +17,7 @@ namespace BAP.VAT.Editor
         {
             "_bakedMesh", "_boneLookupTexture", "_boneWeightTexture", "_boneMaskTexture", "_transformTexture",
             "_boneCount", "_clipMetaData", "_blendShapeNames", "_blendShapeReach", "_shapeRangeTexture",
-            "_shapeDeltaTexture", "_shapeWeightTexture"
+            "_shapeDeltaTexture", "_shapeWeightTexture", "_boneNames"
         };
 
         public override void OnInspectorGUI()

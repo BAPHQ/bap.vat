@@ -16,13 +16,17 @@ namespace BAP.VAT
     public class BakedGPUAnimation : ScriptableObject
     {
         [SerializeField] private GameObject _targetObject;
+        [Tooltip("Bake a whole skeleton instead of one SkinnedMeshRenderer: every Transform under this path in the target " +
+                 "(empty: the first SkinnedMeshRenderer's mesh is baked). Meshes are skinned against it by bone name " +
+                 "(BoneNames, BindPoses), so several meshes can share one rig, see GPUBonePool.")]
+        [SerializeField] private string _skeletonRootPath;
         [SerializeField] private AnimationConfig[] _configs;
         [SerializeField, Range(1, 120)] private int _frameRate = 30;
         [Tooltip("Pin the root bone to each clip's first frame, removing root motion. Off for in place clips, or it also " +
                  "holds the hips at standing height (bob, falls)")]
         [SerializeField] private bool _lockRootBone = true;
         [SerializeField, Range(1, 512)] private int _boneTextureSize = 128;
-        [SerializeField, Range(1, 32)] private int _maskTextureSize = 16;
+        [SerializeField, Range(1, 64)] private int _maskTextureSize = 16;
         [SerializeField, Range(1, 4096)] private int _transformTextureSize = 128;
         [Tooltip("Bake the blend shape curves in the clips. Off, or when no clip animates a blend shape, nothing extra is " +
                  "baked, stored or run at draw time")]
@@ -39,6 +43,11 @@ namespace BAP.VAT
         [SerializeField] private Texture2D _shapeWeightTexture;
         [SerializeField] private string[] _blendShapeNames;
         [SerializeField] private float _blendShapeReach;
+        // Skeleton bakes: each bone's name and rest bind pose (world to bone at the target's rest pose), in bone order
+        [SerializeField] private string[] _boneNames;
+        [SerializeField] private Matrix4x4[] _bindPoses;
+        // Skeleton bakes: each bone's parent bone, -1 for the skeleton root
+        [SerializeField] private int[] _boneParents;
 
         [Serializable]
         public class AnimationConfig
@@ -94,6 +103,34 @@ namespace BAP.VAT
         public int BoneCount
         {
             get => _boneCount;
+        }
+
+        // Whether this asset baked a skeleton (no mesh) for GPUBonePool rather than one mesh for GPUSkinner
+        public bool IsSkeleton
+        {
+            get => !string.IsNullOrEmpty(_skeletonRootPath);
+        }
+
+        // Skeleton bakes only: bone names in bone order, and each bone's rest bind pose
+        public string[] BoneNames
+        {
+            get => _boneNames;
+        }
+
+        public Matrix4x4[] BindPoses
+        {
+            get => _bindPoses;
+        }
+
+        public int[] BoneParents
+        {
+            get => _boneParents;
+        }
+
+        // The bone with this name, or -1
+        public int FindBone(string boneName)
+        {
+            return _boneNames == null ? -1 : Array.IndexOf(_boneNames, boneName);
         }
 
         public ClipMetaData[] MetaData
@@ -166,42 +203,47 @@ namespace BAP.VAT
         // which stay readable.
         public void SampleBones(in GPUSkinnerInstance instance, Matrix4x4[] skin)
         {
-            var transforms = _transformTexture.GetPixelData<Color>(0);
-            var masks = _boneMaskTexture.GetPixelData<Color>(0);
-
             for (var bone = 0; bone < _boneCount; bone++)
             {
-                Vector4 row0 = default, row1 = default, row2 = default;
-                var remaining = 1f;
+                skin[bone] = SampleBone(instance, bone);
+            }
+        }
 
-                // Slots blend in reverse order (7 → 0): higher slots override lower ones by their mask and weight
-                for (var slot = GPUSkinnerInstance.SLOT_COUNT - 1; slot >= 0; slot--)
+        // One bone of SampleBones
+        public Matrix4x4 SampleBone(in GPUSkinnerInstance instance, int bone)
+        {
+            var transforms = _transformTexture.GetPixelData<Color>(0);
+            var masks = _boneMaskTexture.GetPixelData<Color>(0);
+            Vector4 row0 = default, row1 = default, row2 = default;
+            var remaining = 1f;
+
+            // Slots blend in reverse order (7 → 0): higher slots override lower ones by their mask and weight
+            for (var slot = GPUSkinnerInstance.SLOT_COUNT - 1; slot >= 0; slot--)
+            {
+                instance.GetSlot(slot, out var clip, out var time, out var weight);
+
+                if (weight <= 0.001f)
                 {
-                    instance.GetSlot(slot, out var clip, out var time, out var weight);
-
-                    if (weight <= 0.001f)
-                    {
-                        continue;
-                    }
-
-                    // One texel per (clip, bone), row major
-                    var influence = weight * masks[clip * _boneCount + bone].r;
-                    var w = influence * remaining;
-
-                    if (w > 0.001f)
-                    {
-                        AddClipMatrix(transforms, bone, clip, time, w, ref row0, ref row1, ref row2);
-                    }
-
-                    remaining *= 1f - influence;
+                    continue;
                 }
 
-                var blended = Matrix4x4.identity;
-                blended.SetRow(0, row0);
-                blended.SetRow(1, row1);
-                blended.SetRow(2, row2);
-                skin[bone] = instance.ObjectToWorld * blended;
+                // One texel per (clip, bone), row major
+                var influence = weight * masks[clip * _boneCount + bone].r;
+                var w = influence * remaining;
+
+                if (w > 0.001f)
+                {
+                    AddClipMatrix(transforms, bone, clip, time, w, ref row0, ref row1, ref row2);
+                }
+
+                remaining *= 1f - influence;
             }
+
+            var blended = Matrix4x4.identity;
+            blended.SetRow(0, row0);
+            blended.SetRow(1, row1);
+            blended.SetRow(2, row2);
+            return instance.ObjectToWorld * blended;
         }
 
         // The CPU side of GPUSkinner_Blend's BlendShapes for one instance: its weight per baked blend shape, in
@@ -311,227 +353,163 @@ namespace BAP.VAT
                 return;
             }
 
-
             var instance = Instantiate(_targetObject);
+
+            try
+            {
+                if (IsSkeleton)
+                {
+                    BakeSkeleton(instance);
+                }
+                else
+                {
+                    BakeMesh(instance);
+                }
+            }
+            finally
+            {
+                DestroyImmediate(instance);
+            }
+        }
+
+        // A whole skeleton, no mesh: every Transform under the skeleton root is a bone, with its rest pose as bind pose
+        private void BakeSkeleton(GameObject instance)
+        {
+            var root = instance.transform.Find(_skeletonRootPath);
+
+            if (root == null)
+            {
+                Debug.LogError($"Skeleton root '{_skeletonRootPath}' not found under {_targetObject.name}.");
+                return;
+            }
+
+            // Meshes skinned against the skeleton are in the target's space, so it stands at the origin
+            instance.transform.SetPositionAndRotation(Vector3.zero, Quaternion.identity);
+            var bones = root.GetComponentsInChildren<Transform>(true);
+            var bindPoses = new Matrix4x4[bones.Length];
+            var boneNames = new string[bones.Length];
+            var boneParents = new int[bones.Length];
+
+            // The bind pose is the rest pose: take it from the skinned mesh that binds the most of these bones (the
+            // target may stand posed), and from the transforms only for bones no mesh binds
+            var reference = MostBoundMesh(instance, bones);
+            var referenceBones = reference != null ? reference.bones : Array.Empty<Transform>();
+
+            for (var i = 0; i < bones.Length; i++)
+            {
+                var bound = Array.IndexOf(referenceBones, bones[i]);
+                bindPoses[i] = bound >= 0 ? reference.sharedMesh.bindposes[bound] : bones[i].worldToLocalMatrix;
+                boneNames[i] = bones[i].name;
+                boneParents[i] = i == 0 ? -1 : Array.IndexOf(bones, bones[i].parent);
+            }
+
+            if (!BakeClips(instance, bones, bindPoses, root, out var maskTexture, out var transformTexture, out _))
+            {
+                return;
+            }
+
+            _boneNames = boneNames;
+            _bindPoses = bindPoses;
+            _boneParents = boneParents;
+            _blendShapeNames = Array.Empty<string>();
+            _blendShapeReach = 0f;
+
+            DeleteAllSubAssets();
+
+            SaveAsSubAsset(ref _boneMaskTexture, maskTexture, "BoneMaskTexture");
+            SaveAsSubAsset(ref _transformTexture, transformTexture, "TransformTexture");
+            _bakedMesh = null;
+            _boneLookupTexture = null;
+            _boneWeightTexture = null;
+            _shapeRangeTexture = null;
+            _shapeDeltaTexture = null;
+            _shapeWeightTexture = null;
+
+            EditorUtility.SetDirty(this);
+            AssetDatabase.SaveAssets();
+            Debug.Log($"Baked skeleton: {bones.Length} bones, {_clipMetaData.Length} clips.");
+        }
+
+        private static SkinnedMeshRenderer MostBoundMesh(GameObject instance, Transform[] bones)
+        {
+            SkinnedMeshRenderer best = null;
+            var bestCount = 0;
+
+            foreach (var renderer in instance.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                var count = 0;
+
+                foreach (var bone in renderer.bones)
+                {
+                    if (Array.IndexOf(bones, bone) >= 0)
+                    {
+                        count++;
+                    }
+                }
+
+                if (count > bestCount)
+                {
+                    best = renderer;
+                    bestCount = count;
+                }
+            }
+
+            return best;
+        }
+
+        private void BakeMesh(GameObject instance)
+        {
             var skinnedMeshRenderer = instance.GetComponentInChildren<SkinnedMeshRenderer>();
 
             if (skinnedMeshRenderer == null)
             {
                 Debug.LogError("Skinned Mesh Renderer not found in the target GameObject.");
-                DestroyImmediate(instance);
                 return;
             }
 
             var bakedMesh = Instantiate(skinnedMeshRenderer.sharedMesh);
-
-            var vertices = bakedMesh.vertices;
-            var vertexCount = vertices.Length;
+            var vertexCount = bakedMesh.vertexCount;
             var boneWeights = bakedMesh.boneWeights;
-
-            var boneLookupTexture = new Texture2D(_boneTextureSize, _boneTextureSize, TextureFormat.RGBAFloat, false)
-            {
-                filterMode = FilterMode.Point,
-                wrapMode = TextureWrapMode.Clamp
-            };
-
-            var boneWeightTexture = new Texture2D(_boneTextureSize, _boneTextureSize, TextureFormat.RGBAFloat, false)
-            {
-                filterMode = FilterMode.Point,
-                wrapMode = TextureWrapMode.Clamp
-            };
-
             var maxVertexCount = _boneTextureSize * _boneTextureSize;
 
             if (vertexCount > maxVertexCount)
             {
                 Debug.LogError($"Bone texture overflow - {vertexCount}/{maxVertexCount}");
-                DestroyImmediate(instance);
                 return;
             }
+
+            var boneLookupTexture = NewDataTexture(_boneTextureSize);
+            var boneWeightTexture = NewDataTexture(_boneTextureSize);
 
             for (var i = 0; i < vertexCount; i++)
             {
                 var x = i % _boneTextureSize;
                 var y = i / _boneTextureSize;
-
                 var weight = boneWeights[i];
-
-                // Store bone indices in the lookup texture
-                var indices = new Color(
-                    weight.boneIndex0,
-                    weight.boneIndex1,
-                    weight.boneIndex2,
-                    weight.boneIndex3);
-
-                // Store bone weights in the weight texture
-                var weights = new Color(
-                    weight.weight0,
-                    weight.weight1,
-                    weight.weight2,
-                    weight.weight3);
-
-                // Write to textures
-                boneLookupTexture.SetPixel(x, y, indices);
-                boneWeightTexture.SetPixel(x, y, weights);
+                boneLookupTexture.SetPixel(x, y, new Color(weight.boneIndex0, weight.boneIndex1, weight.boneIndex2, weight.boneIndex3));
+                boneWeightTexture.SetPixel(x, y, new Color(weight.weight0, weight.weight1, weight.weight2, weight.weight3));
             }
 
             boneLookupTexture.Apply();
             boneWeightTexture.Apply();
 
-            var maskTexture = new Texture2D(_maskTextureSize, _maskTextureSize, TextureFormat.RGBAFloat, false)
+            if (!BakeClips(instance, skinnedMeshRenderer.bones, bakedMesh.bindposes, skinnedMeshRenderer.rootBone,
+                    out var maskTexture, out var transformTexture, out var totalFrameCount))
             {
-                filterMode = FilterMode.Point,
-                wrapMode = TextureWrapMode.Clamp
-            };
-
-            var bones = skinnedMeshRenderer.bones;
-            _boneCount = bones.Length;
-
-            var totalMaskRowsNeeded = _configs.Length * _boneCount;
-            var totalMaskRowsAvailable = _maskTextureSize * _maskTextureSize;
-
-            if (totalMaskRowsNeeded > totalMaskRowsAvailable)
-            {
-                Debug.LogError($"Mask texture overflow - {totalMaskRowsAvailable}/{totalMaskRowsNeeded}");
-                DestroyImmediate(instance);
                 return;
             }
-
-            var maskIndex = 0;
-
-            for (var i = 0; i < _configs.Length; i++)
-            {
-                var mask = _configs[i].Mask;
-                var maskLookup = new Dictionary<string, bool>();
-
-                if (mask != null)
-                {
-                    for (var j = 0; j < mask.transformCount; j++)
-                        maskLookup[mask.GetTransformPath(j)] = mask.GetTransformActive(j);
-                }
-
-                for (var j = 0; j < _boneCount; j++)
-                {
-                    var bone = skinnedMeshRenderer.bones[j];
-                    var path = GetTransformPathRelativeTo(instance.transform, bone);
-
-                    var active = !maskLookup.TryGetValue(path, out var masked) || masked;
-                    var x = maskIndex % _maskTextureSize;
-                    var y = maskIndex / _maskTextureSize;
-                    maskTexture.SetPixel(x, y, new Color(active ? 1f : 0f, 0, 0, 0));
-                    maskIndex++;
-                }
-            }
-
-            maskTexture.Apply();
-
-            var transformTexture =
-                new Texture2D(_transformTextureSize, _transformTextureSize, TextureFormat.RGBAFloat, false)
-                {
-                    filterMode = FilterMode.Point,
-                    wrapMode = TextureWrapMode.Clamp
-                };
-
-            var clipsLength = _configs.Length;
-            var clipData = new Matrix4x4[clipsLength][,];
-            _clipMetaData = new ClipMetaData[clipsLength];
-
-            var totalFrameCount = 0;
-
-            for (var i = 0; i < clipsLength; i++)
-            {
-                var animationClip = _configs[i].Clip;
-                var clipLength = animationClip.length;
-                var frameCount = Mathf.CeilToInt(animationClip.length * _frameRate);
-
-                _clipMetaData[i] = new ClipMetaData
-                {
-                    Index = i,
-                    StartFrame = totalFrameCount,
-                    FrameCount = frameCount,
-                    LengthSeconds = frameCount / (float)_frameRate,
-                    Loop = animationClip.isLooping
-                };
-
-                totalFrameCount += frameCount;
-
-                clipData[i] = new Matrix4x4[frameCount, _boneCount];
-                // A loop's end pose is its first frame, so sampling up to the end would hold that pose twice per loop
-                var dt = animationClip.isLooping ? clipLength / frameCount : clipLength / (frameCount - 1);
-
-                animationClip.SampleAnimation(instance, 0f);
-                var rootBonePosition = skinnedMeshRenderer.rootBone.position;
-
-                for (var j = 0; j < frameCount; j++)
-                {
-                    var t = j * dt;
-
-                    var oldWrapMode = animationClip.wrapMode;
-                    animationClip.wrapMode = WrapMode.Clamp;
-                    animationClip.SampleAnimation(instance, t);
-                    animationClip.wrapMode = oldWrapMode;
-
-                    if (_lockRootBone)
-                    {
-                        skinnedMeshRenderer.rootBone.position = rootBonePosition;
-                    }
-
-                    for (var k = 0; k < _boneCount; k++)
-                    {
-                        var bone = skinnedMeshRenderer.bones[k];
-                        var bindPose = bakedMesh.bindposes[k];
-                        var matrix = bone.localToWorldMatrix * bindPose;
-                        clipData[i][j, k] = matrix;
-                    }
-                }
-            }
-
-            var totalMatrixCount = totalFrameCount * _boneCount;
-            var totalRowsNeeded = totalMatrixCount * 4;
-            var totalRowsAvailable = _transformTextureSize * _transformTextureSize;
-
-            if (totalRowsNeeded > totalRowsAvailable)
-            {
-                Debug.LogError($"Transform texture overflow - {totalRowsAvailable}/{totalRowsNeeded}");
-                DestroyImmediate(instance);
-                return;
-            }
-
-            var matrixIndex = 0;
-
-            for (var i = 0; i < clipsLength; i++)
-            {
-                var clipFrames = _clipMetaData[i].FrameCount;
-
-                for (var j = 0; j < clipFrames; j++)
-                {
-                    for (var k = 0; k < _boneCount; k++)
-                    {
-                        var m = clipData[i][j, k];
-                        var x = matrixIndex % _transformTextureSize;
-                        var y = matrixIndex / _transformTextureSize * 4;
-
-                        transformTexture.SetPixel(x, y, new Color(m.m00, m.m01, m.m02, m.m03));
-                        transformTexture.SetPixel(x, y + 1, new Color(m.m10, m.m11, m.m12, m.m13));
-                        transformTexture.SetPixel(x, y + 2, new Color(m.m20, m.m21, m.m22, m.m23));
-                        transformTexture.SetPixel(x, y + 3, new Color(m.m30, m.m31, m.m32, m.m33));
-
-                        matrixIndex++;
-                    }
-                }
-            }
-
-            transformTexture.Apply();
 
             if (!BakeBlendShapes(instance.transform, skinnedMeshRenderer, bakedMesh, totalFrameCount,
                     out var shapeRangeTexture, out var shapeDeltaTexture, out var shapeWeightTexture))
             {
-                DestroyImmediate(instance);
                 return;
             }
 
             // The shaders read the baked deltas instead, so the mesh's own copy would only cost memory
             bakedMesh.ClearBlendShapes();
+            _boneNames = null;
+            _bindPoses = null;
+            _boneParents = null;
 
             DeleteAllSubAssets();
 
@@ -554,10 +532,207 @@ namespace BAP.VAT
 
             EditorUtility.SetDirty(this);
             AssetDatabase.SaveAssets();
-
-            DestroyImmediate(instance);
-
             Debug.Log("Baking complete! Assets saved.");
+        }
+
+        // The per clip bone masks and every baked frame's bone matrices (bone to world times its bind pose), for any
+        // list of bones. Fills BoneCount and the clip meta data.
+        private bool BakeClips(
+            GameObject instance,
+            Transform[] bones,
+            Matrix4x4[] bindPoses,
+            Transform rootBone,
+            out Texture2D maskTexture,
+            out Texture2D transformTexture,
+            out int totalFrameCount)
+        {
+            maskTexture = null;
+            transformTexture = null;
+            totalFrameCount = 0;
+            _boneCount = bones.Length;
+
+            var totalMaskRowsNeeded = _configs.Length * _boneCount;
+            var totalMaskRowsAvailable = _maskTextureSize * _maskTextureSize;
+
+            if (totalMaskRowsNeeded > totalMaskRowsAvailable)
+            {
+                Debug.LogError($"Mask texture overflow - {totalMaskRowsAvailable}/{totalMaskRowsNeeded}");
+                return false;
+            }
+
+            maskTexture = NewDataTexture(_maskTextureSize);
+            var maskIndex = 0;
+
+            for (var i = 0; i < _configs.Length; i++)
+            {
+                var mask = _configs[i].Mask;
+                var maskLookup = new Dictionary<string, bool>();
+
+                if (mask != null)
+                {
+                    for (var j = 0; j < mask.transformCount; j++)
+                        maskLookup[mask.GetTransformPath(j)] = mask.GetTransformActive(j);
+                }
+
+                for (var j = 0; j < _boneCount; j++)
+                {
+                    var path = GetTransformPathRelativeTo(instance.transform, bones[j]);
+                    var active = !maskLookup.TryGetValue(path, out var masked) || masked;
+                    maskTexture.SetPixel(maskIndex % _maskTextureSize, maskIndex / _maskTextureSize, new Color(active ? 1f : 0f, 0, 0, 0));
+                    maskIndex++;
+                }
+            }
+
+            maskTexture.Apply();
+
+            var clipsLength = _configs.Length;
+            var clipData = new Matrix4x4[clipsLength][,];
+            _clipMetaData = new ClipMetaData[clipsLength];
+
+            for (var i = 0; i < clipsLength; i++)
+            {
+                var animationClip = _configs[i].Clip;
+                var clipLength = animationClip.length;
+                var frameCount = Mathf.CeilToInt(animationClip.length * _frameRate);
+
+                _clipMetaData[i] = new ClipMetaData
+                {
+                    Index = i,
+                    StartFrame = totalFrameCount,
+                    FrameCount = frameCount,
+                    LengthSeconds = frameCount / (float)_frameRate,
+                    Loop = animationClip.isLooping
+                };
+
+                totalFrameCount += frameCount;
+
+                clipData[i] = new Matrix4x4[frameCount, _boneCount];
+                // A loop's end pose is its first frame, so sampling up to the end would hold that pose twice per loop
+                var dt = animationClip.isLooping ? clipLength / frameCount : clipLength / (frameCount - 1);
+
+                using var sampler = new ClipSampler(instance, animationClip);
+                sampler.Sample(0f);
+                var rootBonePosition = rootBone.position;
+
+                for (var j = 0; j < frameCount; j++)
+                {
+                    sampler.Sample(j * dt);
+
+                    if (_lockRootBone)
+                    {
+                        rootBone.position = rootBonePosition;
+                    }
+
+                    for (var k = 0; k < _boneCount; k++)
+                    {
+                        clipData[i][j, k] = bones[k].localToWorldMatrix * bindPoses[k];
+                    }
+                }
+            }
+
+            var totalRowsNeeded = totalFrameCount * _boneCount * 4;
+            var totalRowsAvailable = _transformTextureSize * _transformTextureSize;
+
+            if (totalRowsNeeded > totalRowsAvailable)
+            {
+                Debug.LogError($"Transform texture overflow - {totalRowsAvailable}/{totalRowsNeeded}");
+                return false;
+            }
+
+            transformTexture = NewDataTexture(_transformTextureSize);
+            var matrixIndex = 0;
+
+            for (var i = 0; i < clipsLength; i++)
+            {
+                for (var j = 0; j < _clipMetaData[i].FrameCount; j++)
+                {
+                    for (var k = 0; k < _boneCount; k++)
+                    {
+                        var m = clipData[i][j, k];
+                        var x = matrixIndex % _transformTextureSize;
+                        var y = matrixIndex / _transformTextureSize * 4;
+
+                        transformTexture.SetPixel(x, y, new Color(m.m00, m.m01, m.m02, m.m03));
+                        transformTexture.SetPixel(x, y + 1, new Color(m.m10, m.m11, m.m12, m.m13));
+                        transformTexture.SetPixel(x, y + 2, new Color(m.m20, m.m21, m.m22, m.m23));
+                        transformTexture.SetPixel(x, y + 3, new Color(m.m30, m.m31, m.m32, m.m33));
+                        matrixIndex++;
+                    }
+                }
+            }
+
+            transformTexture.Apply();
+            return true;
+        }
+
+        // Poses the target at a clip's time. Generic clips sample straight onto the transforms; humanoid clips need the
+        // target's Animator and avatar to retarget, and in the editor only AnimationMode sampling applies them.
+        private sealed class ClipSampler : IDisposable
+        {
+            private readonly GameObject _instance;
+            private readonly AnimationClip _clip;
+            private readonly GameObject _animatorObject;
+            private readonly bool _startedAnimationMode;
+
+            public ClipSampler(GameObject instance, AnimationClip clip)
+            {
+                _instance = instance;
+                _clip = clip;
+
+                if (!clip.isHumanMotion)
+                {
+                    return;
+                }
+
+                var animator = instance.GetComponentInChildren<Animator>();
+
+                if (animator == null || animator.avatar == null || !animator.avatar.isHuman)
+                {
+                    throw new InvalidOperationException($"{clip.name} is a humanoid clip; the target needs an Animator with a humanoid avatar.");
+                }
+
+                _animatorObject = animator.gameObject;
+
+                if (!AnimationMode.InAnimationMode())
+                {
+                    AnimationMode.StartAnimationMode();
+                    _startedAnimationMode = true;
+                }
+            }
+
+            public void Sample(float time)
+            {
+                if (_animatorObject == null)
+                {
+                    var oldWrapMode = _clip.wrapMode;
+                    _clip.wrapMode = WrapMode.Clamp;
+                    _clip.SampleAnimation(_instance, time);
+                    _clip.wrapMode = oldWrapMode;
+                    return;
+                }
+
+                AnimationMode.BeginSampling();
+                AnimationMode.SampleAnimationClip(_animatorObject, _clip, time);
+                AnimationMode.EndSampling();
+            }
+
+            public void Dispose()
+            {
+                if (_startedAnimationMode)
+                {
+                    AnimationMode.StopAnimationMode();
+                }
+            }
+        }
+
+        // Linear (no sRGB conversion), unfiltered float data: every texel is read back exactly as baked
+        private static Texture2D NewDataTexture(int size)
+        {
+            return new Texture2D(size, size, TextureFormat.RGBAFloat, false, true)
+            {
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp
+            };
         }
 
         // Bakes the blend shapes the clips animate: their weights per baked frame, and their deltas as a sparse list per
@@ -786,12 +961,7 @@ namespace BAP.VAT
 
         private static Texture2D CreateDataTexture(int size, Color[] pixels)
         {
-            var texture = new Texture2D(size, size, TextureFormat.RGBAFloat, false)
-            {
-                filterMode = FilterMode.Point,
-                wrapMode = TextureWrapMode.Clamp
-            };
-
+            var texture = NewDataTexture(size);
             texture.SetPixels(pixels);
             texture.Apply();
             return texture;

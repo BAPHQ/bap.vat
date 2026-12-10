@@ -23,4 +23,15 @@ struct GPUSkinnerBone
     float4 row2;
 };
 
+// One link of a bone pool's aim constraint (GPUBonePool.AimLink): the bone turns its rest forward (+Z of the baked
+// skeleton) toward the rig's aim target, by up to maxAngle radians times weight. Links run root to tip.
+struct GPUAimLink
+{
+    uint bone;
+    float weight;
+    float maxAngle;
+    float pad;
+    float4 pivotRest; // the bone's origin in the skeleton's rest space
+};
+
 #endif

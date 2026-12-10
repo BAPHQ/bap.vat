@@ -2,8 +2,14 @@
 // results. Dispatched by GPUSkinner.Render:
 //   BlendBones:  one thread per (instance, bone), always.
 //   BlendShapes: one thread per (instance, blend shape), only when the asset baked blend shapes.
+// and by GPUBonePool.Update, where an instance is a rig:
+//   BlendBones:  as above, leaving rigs with no weighted slot alone (their bones are uploaded from the CPU).
+//   AimLinks:    one thread per rig, each aim link's accumulated turn toward the rig's target.
+//   ApplyAim:    one thread per (rig, bone), turns each bone by the deepest aim link above it.
 #pragma kernel BlendBones
 #pragma kernel BlendShapes
+#pragma kernel AimLinks
+#pragma kernel ApplyAim
 
 #include "GPUSkinner_Common.hlsl"
 
@@ -26,6 +32,15 @@ uint transform_tex_size;
 uint mask_tex_size;
 uint shape_count;
 uint shape_weight_tex_size;
+
+// GPUBonePool only
+uint skip_unweighted;
+StructuredBuffer<GPUAimLink> aim_links;
+// Per bone, the deepest aim link it hangs under, or -1
+StructuredBuffer<int> bone_links;
+// Per (rig, link), that link's turn with every link above it applied, as a 3x4 matrix in world space
+RWStructuredBuffer<GPUSkinnerBone> aim_turns;
+uint aim_link_count;
 
 // The two global frames either side of the time, and how far between them. A loop's frames stop short of its end pose
 // (the first frame again), so its last frame blends into its first; other clips end on their end pose and hold it.
@@ -90,6 +105,12 @@ void BlendBones(uint3 id : SV_DispatchThreadID)
     GPUSkinnerInstance instance = instance_data[instanceIndex];
     float3x4 blended = 0;
     float remaining = 1.0;
+
+    float4 slotWeights = instance.weight[0] + instance.weight[1];
+    if (skip_unweighted != 0 && dot(slotWeights, 1.0) <= 0.001)
+    {
+        return;
+    }
 
     // Slots blend in reverse order (7 → 0): higher slots override lower ones by their mask and weight
     [unroll]
@@ -163,4 +184,100 @@ void BlendShapes(uint3 id : SV_DispatchThreadID)
     }
 
     shape_weights[instanceIndex * shape_count + shape] = blended;
+}
+
+float3x4 LoadBone(uint index)
+{
+    GPUSkinnerBone b = bone_matrices[index];
+    return float3x4(b.row0, b.row1, b.row2);
+}
+
+void StoreBone(RWStructuredBuffer<GPUSkinnerBone> target, uint index, float3x4 m)
+{
+    GPUSkinnerBone b;
+    b.row0 = m[0];
+    b.row1 = m[1];
+    b.row2 = m[2];
+    target[index] = b;
+}
+
+// a after b, both affine
+float3x4 Then(float3x4 a, float3x4 b)
+{
+    return mul(a, float4x4(b[0], b[1], b[2], float4(0, 0, 0, 1)));
+}
+
+// A turn of angle radians about axis (unit) through pivot
+float3x4 TurnAbout(float3 pivot, float3 axis, float angle)
+{
+    float s, c;
+    sincos(angle, s, c);
+    float t = 1.0 - c;
+    float3x3 r = float3x3(
+        t * axis.x * axis.x + c,          t * axis.x * axis.y - s * axis.z, t * axis.x * axis.z + s * axis.y,
+        t * axis.x * axis.y + s * axis.z, t * axis.y * axis.y + c,          t * axis.y * axis.z - s * axis.x,
+        t * axis.x * axis.z - s * axis.y, t * axis.y * axis.z + s * axis.x, t * axis.z * axis.z + c);
+    float3 offset = pivot - mul(r, pivot);
+    return float3x4(float4(r[0], offset.x), float4(r[1], offset.y), float4(r[2], offset.z));
+}
+
+[numthreads(64, 1, 1)]
+void AimLinks(uint3 id : SV_DispatchThreadID)
+{
+    uint rig = id.x;
+
+    if (rig >= instance_count)
+    {
+        return;
+    }
+
+    float4 aim = instance_data[rig].custom;
+    float3x4 turn = float3x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0);
+
+    for (uint k = 0; k < aim_link_count; k++)
+    {
+        GPUAimLink link = aim_links[k];
+
+        if (aim.w > 0.0)
+        {
+            float3x4 bone = Then(turn, LoadBone(rig * bone_count + link.bone));
+            float3 pivot = mul(bone, float4(link.pivotRest.xyz, 1.0));
+            float3 forward = normalize(mul((float3x3)bone, float3(0, 0, 1)));
+            float3 wanted = normalize(aim.xyz - pivot);
+            float3 axis = cross(forward, wanted);
+            float axisLength = length(axis);
+
+            if (axisLength > 1e-5)
+            {
+                float angle = acos(clamp(dot(forward, wanted), -1.0, 1.0));
+                angle = min(angle, link.maxAngle) * link.weight * saturate(aim.w);
+                turn = Then(TurnAbout(pivot, axis / axisLength, angle), turn);
+            }
+        }
+
+        StoreBone(aim_turns, rig * aim_link_count + k, turn);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void ApplyAim(uint3 id : SV_DispatchThreadID)
+{
+    uint rig = id.x / bone_count;
+    uint bone = id.x % bone_count;
+
+    if (rig >= instance_count)
+    {
+        return;
+    }
+
+    int link = bone_links[bone];
+
+    if (link < 0 || instance_data[rig].custom.w <= 0.0)
+    {
+        return;
+    }
+
+    GPUSkinnerBone t = aim_turns[rig * aim_link_count + link];
+    float3x4 turn = float3x4(t.row0, t.row1, t.row2);
+    StoreBone(bone_matrices, id.x, Then(turn, LoadBone(id.x)));
 }
