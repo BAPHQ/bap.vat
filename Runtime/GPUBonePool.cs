@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
 using UnityEngine;
 
 namespace BAP.VAT
@@ -10,7 +11,8 @@ namespace BAP.VAT
     //
     // A rig is either baked or live:
     //   baked: fill Rigs[rig] (ObjectToWorld, slots, and Custom = aim target xyz and weight w), the blend pass poses it;
-    //   live:  SetLive(rig, skin) hands it a pose from the CPU (an Animator with IK, say) and the blend pass leaves it.
+    //   live:  SetLive(rig) marks it as posed from the CPU (an Animator with IK, say): the caller writes its skin matrices
+//          into LiveBones (from a transform job, say) and the blend pass leaves it.
     // Call Update once a frame after the rigs are filled and before anything draws.
     public sealed class GPUBonePool : IDisposable
     {
@@ -65,8 +67,7 @@ namespace BAP.VAT
         private readonly int[] _boneLinks;
         private readonly Stack<int> _free = new();
         private readonly bool[] _live;
-        private readonly GPUSkinnerBone[] _liveBones;
-        private readonly List<int> _liveDirty = new();
+        private int _liveCount;
         private GraphicsBuffer _rigBuffer;
         private GraphicsBuffer _clipBuffer;
         private GraphicsBuffer _boneBuffer;
@@ -79,6 +80,9 @@ namespace BAP.VAT
         public int Capacity { get; }
         // Baked rigs' animation, filled by the caller each frame. Custom is the aim target (xyz, world) and weight (w).
         public GPUSkinnerInstance[] Rigs { get; }
+        // Live rigs' skin matrices, rig * BoneCount + bone: bone to world times the skeleton's bind pose. Uploaded whole
+        // each Update while any rig is live; the blend pass then overwrites the baked rigs.
+        public NativeArray<GPUSkinnerBone> LiveBones { get; }
 
         public GPUBonePool(BakedGPUAnimation skeleton, ComputeShader blendShader, int capacity, AimLink[] aimLinks)
         {
@@ -90,7 +94,7 @@ namespace BAP.VAT
             Capacity = capacity;
             Rigs = new GPUSkinnerInstance[capacity];
             _live = new bool[capacity];
-            _liveBones = new GPUSkinnerBone[capacity * skeleton.BoneCount];
+            LiveBones = new NativeArray<GPUSkinnerBone>(capacity * skeleton.BoneCount, Allocator.Persistent);
 
             for (var i = capacity - 1; i >= 0; i--)
             {
@@ -132,41 +136,33 @@ namespace BAP.VAT
 
         public void Release(int rig)
         {
+            SetBaked(rig);
             Rigs[rig].ClearSlots();
             Rigs[rig].Custom = Vector4.zero;
-            _live[rig] = false;
             _free.Push(rig);
         }
 
-        // Poses a rig from the CPU this frame: skin[bone] is bone to world times the skeleton's bind pose, in the
-        // skeleton's bone order. A live rig keeps no slots, so the blend pass leaves its bones alone.
-        public void SetLive(int rig, Matrix4x4[] skin)
+        // The rig's pose comes from LiveBones from now on. A live rig keeps no slots, so the blend pass leaves it alone.
+        public void SetLive(int rig)
         {
             Rigs[rig].ClearSlots();
             Rigs[rig].Custom = Vector4.zero;
-            _live[rig] = true;
 
-            var boneCount = _skeleton.BoneCount;
-            var start = rig * boneCount;
-
-            for (var i = 0; i < boneCount; i++)
+            if (!_live[rig])
             {
-                var m = skin[i];
-                _liveBones[start + i] = new GPUSkinnerBone
-                {
-                    Row0 = m.GetRow(0),
-                    Row1 = m.GetRow(1),
-                    Row2 = m.GetRow(2)
-                };
+                _live[rig] = true;
+                _liveCount++;
             }
-
-            _liveDirty.Add(rig);
         }
 
         // Hands a rig back to the blend pass
         public void SetBaked(int rig)
         {
-            _live[rig] = false;
+            if (_live[rig])
+            {
+                _live[rig] = false;
+                _liveCount--;
+            }
         }
 
         public bool IsLive(int rig) => _live[rig];
@@ -182,13 +178,11 @@ namespace BAP.VAT
 
             var boneCount = _skeleton.BoneCount;
 
-            for (var i = 0; i < _liveDirty.Count; i++)
+            if (_liveCount > 0)
             {
-                var rig = _liveDirty[i];
-                _boneBuffer.SetData(_liveBones, rig * boneCount, rig * boneCount, boneCount);
+                _boneBuffer.SetData(LiveBones, 0, 0, count * boneCount);
             }
 
-            _liveDirty.Clear();
             _rigBuffer.SetData(Rigs, 0, 0, count);
 
             _blendShader.SetBuffer(_blendKernel, INSTANCE_DATA, _rigBuffer);
@@ -327,6 +321,11 @@ namespace BAP.VAT
 
         public void Dispose()
         {
+            if (LiveBones.IsCreated)
+            {
+                LiveBones.Dispose();
+            }
+
             _rigBuffer?.Release();
             _clipBuffer?.Release();
             _boneBuffer?.Release();
