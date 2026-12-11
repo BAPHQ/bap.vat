@@ -6,10 +6,14 @@
 //   BlendBones:  as above, leaving rigs with no weighted slot alone (their bones are uploaded from the CPU).
 //   AimLinks:    one thread per rig, each aim link's accumulated turn toward the rig's target.
 //   ApplyAim:    one thread per (rig, bone), turns each bone by the deepest aim link above it.
+//   ScalePivots: one thread per (rig, scale link), where the link's bone pivots after the aim.
+//   ApplyScale:  one thread per (rig, bone), scales each bone about the pivot of the scale link above it.
 #pragma kernel BlendBones
 #pragma kernel BlendShapes
 #pragma kernel AimLinks
 #pragma kernel ApplyAim
+#pragma kernel ScalePivots
+#pragma kernel ApplyScale
 
 #include "GPUSkinner_Common.hlsl"
 
@@ -18,7 +22,7 @@ StructuredBuffer<GPUSkinnerInstance> instance_data;
 StructuredBuffer<float4> clip_data;
 RWStructuredBuffer<GPUSkinnerBone> bone_matrices;
 
-// Bone matrices per baked frame (four rows of texels each), and per clip bone masks (BakedGPUAnimation)
+// Bone matrices per baked frame (three rows of texels each), and per clip bone masks (BakedGPUAnimation)
 Texture2D<float4> transform_tex;
 Texture2D<float4> bone_mask_tex;
 
@@ -69,7 +73,7 @@ float3x4 GetFrameMatrix(uint bone, uint globalFrame)
 {
     uint index = globalFrame * bone_count + bone;
     int x = index % transform_tex_size;
-    int y = (index / transform_tex_size) * 4;
+    int y = (index / transform_tex_size) * 3;
     return float3x4(
         transform_tex.Load(int3(x, y, 0)),
         transform_tex.Load(int3(x, y + 1, 0)),
@@ -280,4 +284,70 @@ void ApplyAim(uint3 id : SV_DispatchThreadID)
     GPUSkinnerBone t = aim_turns[rig * aim_link_count + link];
     float3x4 turn = float3x4(t.row0, t.row1, t.row2);
     StoreBone(bone_matrices, id.x, Then(turn, LoadBone(id.x)));
+}
+
+struct GPUScaleLink
+{
+    uint bone;
+    uint channel;
+    float2 pad;
+    float4 pivotRest;
+};
+
+// Per rig, its scale for each channel (GPUBonePool.Scales)
+StructuredBuffer<float4> rig_scales;
+StructuredBuffer<GPUScaleLink> scale_links;
+// Per bone, the scale link above it, or -1
+StructuredBuffer<int> bone_scale_links;
+// Per (rig, scale link), the pivot in world space
+RWStructuredBuffer<float4> scale_pivots;
+uint scale_link_count;
+
+[numthreads(64, 1, 1)]
+void ScalePivots(uint3 id : SV_DispatchThreadID)
+{
+    uint rig = id.x / scale_link_count;
+    uint link = id.x % scale_link_count;
+
+    if (rig >= instance_count)
+    {
+        return;
+    }
+
+    GPUScaleLink l = scale_links[link];
+    scale_pivots[id.x] = float4(mul(LoadBone(rig * bone_count + l.bone), float4(l.pivotRest.xyz, 1.0)), 1.0);
+}
+
+[numthreads(64, 1, 1)]
+void ApplyScale(uint3 id : SV_DispatchThreadID)
+{
+    uint rig = id.x / bone_count;
+    uint bone = id.x % bone_count;
+
+    if (rig >= instance_count)
+    {
+        return;
+    }
+
+    int link = bone_scale_links[bone];
+
+    if (link < 0)
+    {
+        return;
+    }
+
+    float scale = rig_scales[rig][scale_links[link].channel];
+
+    if (abs(scale - 1.0) < 1e-4)
+    {
+        return;
+    }
+
+    // Uniform scale about the pivot: s * m, then move the translation so the pivot stays put
+    float3 pivot = scale_pivots[rig * scale_link_count + link].xyz;
+    float3x4 m = LoadBone(id.x) * scale;
+    m[0].w += (1.0 - scale) * pivot.x;
+    m[1].w += (1.0 - scale) * pivot.y;
+    m[2].w += (1.0 - scale) * pivot.z;
+    StoreBone(bone_matrices, id.x, m);
 }

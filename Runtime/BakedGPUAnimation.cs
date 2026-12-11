@@ -56,6 +56,8 @@ namespace BAP.VAT
             public AvatarMask Mask;
             [Tooltip("Leave the blend shapes to lower slots even if this clip animates them")]
             public bool IgnoreBlendShapes;
+            [Tooltip("Bake the clip mirrored left to right, as an Animator state with Mirror plays it. Left and right bones pair up by the side mark ending their name (.l/.r, _l/_r, L/R, Left/Right), and the rest pose must be symmetric")]
+            public bool Mirror;
         }
 
         [Serializable]
@@ -326,7 +328,7 @@ namespace BAP.VAT
             AddFrameRows(transforms, frameB * _boneCount + bone, weight * t, ref row0, ref row1, ref row2);
         }
 
-        // Four rows of texels per baked matrix, the top three hold the affine part
+        // Three rows of texels per baked matrix: its affine part (the bottom row is always 0 0 0 1)
         private void AddFrameRows(
             NativeArray<Color> transforms,
             int matrixIndex,
@@ -336,7 +338,7 @@ namespace BAP.VAT
             ref Vector4 row2)
         {
             var size = _transformTexture.width;
-            var pixel = matrixIndex / size * 4 * size + matrixIndex % size;
+            var pixel = matrixIndex / size * 3 * size + matrixIndex % size;
             row0 += (Vector4) transforms[pixel] * weight;
             row1 += (Vector4) transforms[pixel + size] * weight;
             row2 += (Vector4) transforms[pixel + size * 2] * weight;
@@ -628,14 +630,20 @@ namespace BAP.VAT
                         clipData[i][j, k] = bones[k].localToWorldMatrix * bindPoses[k];
                     }
                 }
+
+                if (_configs[i].Mirror)
+                {
+                    MirrorFrames(clipData[i], MirrorPartners(bones));
+                }
             }
 
-            var totalRowsNeeded = totalFrameCount * _boneCount * 4;
-            var totalRowsAvailable = _transformTextureSize * _transformTextureSize;
+            // Matrices fill the texture in bands three rows tall, one matrix per column
+            var matricesNeeded = totalFrameCount * _boneCount;
+            var matricesAvailable = _transformTextureSize / 3 * _transformTextureSize;
 
-            if (totalRowsNeeded > totalRowsAvailable)
+            if (matricesNeeded > matricesAvailable)
             {
-                Debug.LogError($"Transform texture overflow - {totalRowsAvailable}/{totalRowsNeeded}");
+                Debug.LogError($"Transform texture overflow - {matricesAvailable}/{matricesNeeded} matrices");
                 return false;
             }
 
@@ -650,12 +658,11 @@ namespace BAP.VAT
                     {
                         var m = clipData[i][j, k];
                         var x = matrixIndex % _transformTextureSize;
-                        var y = matrixIndex / _transformTextureSize * 4;
+                        var y = matrixIndex / _transformTextureSize * 3;
 
                         transformTexture.SetPixel(x, y, new Color(m.m00, m.m01, m.m02, m.m03));
                         transformTexture.SetPixel(x, y + 1, new Color(m.m10, m.m11, m.m12, m.m13));
                         transformTexture.SetPixel(x, y + 2, new Color(m.m20, m.m21, m.m22, m.m23));
-                        transformTexture.SetPixel(x, y + 3, new Color(m.m30, m.m31, m.m32, m.m33));
                         matrixIndex++;
                     }
                 }
@@ -667,12 +674,79 @@ namespace BAP.VAT
 
         // Poses the target at a clip's time. Generic clips sample straight onto the transforms; humanoid clips need the
         // target's Animator and avatar to retarget, and in the editor only AnimationMode sampling applies them.
+        // A mirrored pose, frame by frame: each bone takes its partner's skin matrix reflected through the skeleton's YZ
+        // plane (R * skin * R, R flipping X). With a symmetric rest pose that is the pose mirrored left to right.
+        private static void MirrorFrames(Matrix4x4[,] frames, int[] partners)
+        {
+            var reflect = Matrix4x4.Scale(new Vector3(-1f, 1f, 1f));
+            var frame = new Matrix4x4[partners.Length];
+
+            for (var j = 0; j < frames.GetLength(0); j++)
+            {
+                for (var k = 0; k < partners.Length; k++)
+                {
+                    frame[k] = frames[j, k];
+                }
+
+                for (var k = 0; k < partners.Length; k++)
+                {
+                    frames[j, k] = reflect * frame[partners[k]] * reflect;
+                }
+            }
+        }
+
+        // Each bone's mirror partner by name, or the bone itself for bones on the centre line
+        private static int[] MirrorPartners(Transform[] bones)
+        {
+            var byName = new Dictionary<string, int>();
+
+            for (var k = 0; k < bones.Length; k++)
+            {
+                byName[bones[k].name] = k;
+            }
+
+            var partners = new int[bones.Length];
+
+            for (var k = 0; k < bones.Length; k++)
+            {
+                partners[k] = byName.TryGetValue(MirroredName(bones[k].name), out var partner) ? partner : k;
+            }
+
+            return partners;
+        }
+
+        // Side marks at the end of a bone name
+        private static readonly (string, string)[] SIDE_MARKS =
+        {
+            (".l", ".r"), ("_l", "_r"), (" l", " r"), (".L", ".R"), ("_L", "_R"), (" L", " R"), ("Left", "Right")
+        };
+
+        private static string MirroredName(string name)
+        {
+            foreach (var (left, right) in SIDE_MARKS)
+            {
+                if (name.EndsWith(left, StringComparison.Ordinal))
+                {
+                    return name.Substring(0, name.Length - left.Length) + right;
+                }
+
+                if (name.EndsWith(right, StringComparison.Ordinal))
+                {
+                    return name.Substring(0, name.Length - right.Length) + left;
+                }
+            }
+
+            return name;
+        }
+
         private sealed class ClipSampler : IDisposable
         {
             private readonly GameObject _instance;
             private readonly AnimationClip _clip;
             private readonly GameObject _animatorObject;
             private readonly bool _startedAnimationMode;
+            private readonly Transform _hips;
+            private readonly float _levelOffset;
 
             public ClipSampler(GameObject instance, AnimationClip clip)
             {
@@ -692,6 +766,11 @@ namespace BAP.VAT
                 }
 
                 _animatorObject = animator.gameObject;
+
+                // The clip's Root Transform Position (Y) Offset, which an Animator applies to the body and sampling
+                // through AnimationMode leaves out; it is in the avatar's normalised units
+                _hips = animator.GetBoneTransform(HumanBodyBones.Hips);
+                _levelOffset = AnimationUtility.GetAnimationClipSettings(clip).level * animator.humanScale;
 
                 if (!AnimationMode.InAnimationMode())
                 {
@@ -714,6 +793,11 @@ namespace BAP.VAT
                 AnimationMode.BeginSampling();
                 AnimationMode.SampleAnimationClip(_animatorObject, _clip, time);
                 AnimationMode.EndSampling();
+
+                if (_levelOffset != 0f)
+                {
+                    _hips.position -= _animatorObject.transform.up * _levelOffset;
+                }
             }
 
             public void Dispose()
@@ -722,6 +806,7 @@ namespace BAP.VAT
                 {
                     AnimationMode.StopAnimationMode();
                 }
+
             }
         }
 
