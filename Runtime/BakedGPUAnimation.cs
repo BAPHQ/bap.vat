@@ -49,6 +49,15 @@ namespace BAP.VAT
         // Skeleton bakes: each bone's parent bone, -1 for the skeleton root
         [SerializeField] private int[] _boneParents;
 
+        // Bones the CPU samples often (what attachments ride, aim and scale pivots), kept as plain rows beside the
+        // texture so sampling them reads neither the texture nor its masks. Filled after every bake.
+        [Tooltip("Bones the CPU samples every frame (what attachments ride, aim and scale link bones). Their frames are also kept as plain rows, so sampling them skips the textures.")]
+        [SerializeField] private string[] _cpuBoneNames = Array.Empty<string>();
+        [SerializeField, HideInInspector] private int[] _cpuBoneSlots = Array.Empty<int>();
+        [SerializeField, HideInInspector] private Vector4[] _cpuRows = Array.Empty<Vector4>();
+        [SerializeField, HideInInspector] private float[] _cpuMasks = Array.Empty<float>();
+        [SerializeField, HideInInspector] private int _cpuFrameCount;
+
         [Serializable]
         public class AnimationConfig
         {
@@ -212,7 +221,55 @@ namespace BAP.VAT
         }
 
         // One bone of SampleBones
-        public Matrix4x4 SampleBone(in GPUSkinnerInstance instance, int bone) => Sampler().SampleBone(instance, bone);
+        public Matrix4x4 SampleBone(in GPUSkinnerInstance instance, int bone) =>
+            HasCpuRows(bone) ? SampleCpuBone(instance, bone) : Sampler().SampleBone(instance, bone);
+
+        // Whether the bone's frames are kept as plain rows (_cpuBoneNames)
+        public bool HasCpuRows(int bone) => bone < _cpuBoneSlots.Length && _cpuBoneSlots[bone] >= 0;
+
+        // SampleBone from the plain rows, for a bone with HasCpuRows
+        public Matrix4x4 SampleCpuBone(in GPUSkinnerInstance instance, int bone)
+        {
+            var slotOfBone = _cpuBoneSlots[bone];
+            var rows = slotOfBone * _cpuFrameCount * 3;
+            Vector4 row0 = default, row1 = default, row2 = default;
+            var remaining = 1f;
+
+            for (var slot = GPUSkinnerInstance.SLOT_COUNT - 1; slot >= 0; slot--)
+            {
+                instance.GetSlot(slot, out var clip, out var time, out var weight);
+
+                if (weight <= 0.001f)
+                {
+                    continue;
+                }
+
+                var influence = weight * _cpuMasks[clip * _cpuBoneNames.Length + slotOfBone];
+                var w = influence * remaining;
+
+                if (w > 0.001f)
+                {
+                    GetFramePair(_clipMetaData[clip], time, out var frameA, out var frameB, out var t);
+                    AddCpuRows(rows + frameA * 3, w * (1f - t), ref row0, ref row1, ref row2);
+                    AddCpuRows(rows + frameB * 3, w * t, ref row0, ref row1, ref row2);
+                }
+
+                remaining *= 1f - influence;
+            }
+
+            var blended = Matrix4x4.identity;
+            blended.SetRow(0, row0);
+            blended.SetRow(1, row1);
+            blended.SetRow(2, row2);
+            return instance.ObjectToWorld * blended;
+        }
+
+        private void AddCpuRows(int at, float weight, ref Vector4 row0, ref Vector4 row1, ref Vector4 row2)
+        {
+            row0 += _cpuRows[at] * weight;
+            row1 += _cpuRows[at + 1] * weight;
+            row2 += _cpuRows[at + 2] * weight;
+        }
 
         // Samples bones from the baked textures' pixels, fetched once. Use one for a batch of samples and drop it:
         // the pixels it holds are only good until the textures change or play mode does.
@@ -370,6 +427,60 @@ namespace BAP.VAT
 
 #if UNITY_EDITOR
 
+        // Copies the _cpuBoneNames bones' frames and masks out of the baked textures. Runs after every skeleton bake;
+        // run it alone after changing the list.
+        [ContextMenu("Rebuild CPU Bone Rows")]
+        public void BuildCpuRows()
+        {
+            _cpuBoneSlots = new int[_boneCount];
+            Array.Fill(_cpuBoneSlots, -1);
+            var bones = new int[_cpuBoneNames.Length];
+
+            for (var k = 0; k < bones.Length; k++)
+            {
+                bones[k] = FindBone(_cpuBoneNames[k]);
+
+                if (bones[k] < 0)
+                {
+                    throw new ArgumentException($"CPU bone '{_cpuBoneNames[k]}' is not in {name}.");
+                }
+
+                _cpuBoneSlots[bones[k]] = k;
+            }
+
+            _cpuFrameCount = 0;
+            foreach (var clip in _clipMetaData)
+            {
+                _cpuFrameCount = Mathf.Max(_cpuFrameCount, clip.StartFrame + clip.FrameCount);
+            }
+
+            var transforms = _transformTexture.GetPixelData<Color>(0);
+            var masks = _boneMaskTexture.GetPixelData<Color>(0);
+            var size = _transformTexture.width;
+            _cpuRows = new Vector4[bones.Length * _cpuFrameCount * 3];
+            _cpuMasks = new float[_clipMetaData.Length * bones.Length];
+
+            for (var k = 0; k < bones.Length; k++)
+            {
+                for (var frame = 0; frame < _cpuFrameCount; frame++)
+                {
+                    Vector4 row0 = default, row1 = default, row2 = default;
+                    AddFrameRows(transforms, size, frame * _boneCount + bones[k], 1f, ref row0, ref row1, ref row2);
+                    var at = (k * _cpuFrameCount + frame) * 3;
+                    _cpuRows[at] = row0;
+                    _cpuRows[at + 1] = row1;
+                    _cpuRows[at + 2] = row2;
+                }
+
+                for (var clip = 0; clip < _clipMetaData.Length; clip++)
+                {
+                    _cpuMasks[clip * bones.Length + k] = masks[clip * _boneCount + bones[k]].r;
+                }
+            }
+
+            EditorUtility.SetDirty(this);
+        }
+
         // Run from BakedGPUAnimationEditor's Bake button
         public void BakeAnimation()
         {
@@ -451,6 +562,7 @@ namespace BAP.VAT
             _shapeDeltaTexture = null;
             _shapeWeightTexture = null;
 
+            BuildCpuRows();
             EditorUtility.SetDirty(this);
             AssetDatabase.SaveAssets();
             Debug.Log($"Baked skeleton: {bones.Length} bones, {_clipMetaData.Length} clips.");

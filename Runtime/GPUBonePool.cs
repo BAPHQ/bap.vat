@@ -102,6 +102,7 @@ namespace BAP.VAT
         private readonly int[] _sampleStamps;
         private int _sampleStamp;
         private BakedGPUAnimation.BoneSampler _sampler;
+        private bool _samplerReady;
         private readonly Stack<int> _free = new();
         private readonly bool[] _live;
         private int _liveCount;
@@ -308,7 +309,7 @@ namespace BAP.VAT
         public void SampleBonesToWorld(int rig, int[] bones, Matrix4x4[] boneToWorld)
         {
             _sampleStamp++;
-            _sampler = _skeleton.Sampler();
+            _samplerReady = false;
             var turns = AimTurns(rig);
 
             for (var i = 0; i < bones.Length; i++)
@@ -341,10 +342,27 @@ namespace BAP.VAT
             if (_sampleStamps[bone] != _sampleStamp)
             {
                 _sampleStamps[bone] = _sampleStamp;
-                _sampleCache[bone] = _sampler.SampleBone(Rigs[rig], bone);
+                _sampleCache[bone] = SampleUncached(rig, bone);
             }
 
             return _sampleCache[bone];
+        }
+
+        // Bones with CPU rows skip the textures; the rest fetch their pixels once per call
+        private Matrix4x4 SampleUncached(int rig, int bone)
+        {
+            if (_skeleton.HasCpuRows(bone))
+            {
+                return _skeleton.SampleCpuBone(Rigs[rig], bone);
+            }
+
+            if (!_samplerReady)
+            {
+                _sampler = _skeleton.Sampler();
+                _samplerReady = true;
+            }
+
+            return _sampler.SampleBone(Rigs[rig], bone);
         }
 
         // The CPU side of AimLinks for one rig, into a scratch array reused by every call
