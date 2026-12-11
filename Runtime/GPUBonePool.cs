@@ -13,7 +13,9 @@ namespace BAP.VAT
     //   baked: fill Rigs[rig] (ObjectToWorld, slots, and Custom = aim target xyz and weight w), and Scales[rig] for its
     //          scale groups; the blend pass poses it;
     //   live:  SetLive(rig) marks it as posed from the CPU (an Animator with IK, say): the caller writes its skin matrices
-//          into LiveBones (from a transform job, say) and the blend pass leaves it.
+    //          into LiveBones (from a transform job, say) and the blend pass leaves it.
+    // SetShown(rig, false) stops posing a rig nothing draws (culled from sight, say): Update neither blends nor uploads
+    // it, and its bones hold whatever they last were until it is shown again.
     // Call Update once a frame after the rigs are filled and before anything draws.
     public sealed partial class GPUBonePool : IDisposable
     {
@@ -33,6 +35,7 @@ namespace BAP.VAT
         private static readonly int TRANSFORM_TEX_SIZE = Shader.PropertyToID("transform_tex_size");
         private static readonly int MASK_TEX_SIZE = Shader.PropertyToID("mask_tex_size");
         private static readonly int SKIP_UNWEIGHTED = Shader.PropertyToID("skip_unweighted");
+        private static readonly int SHOWN_RIGS = Shader.PropertyToID("shown_rigs");
         private static readonly int AIM_LINKS = Shader.PropertyToID("aim_links");
         private static readonly int BONE_LINKS = Shader.PropertyToID("bone_links");
         private static readonly int AIM_TURNS = Shader.PropertyToID("aim_turns");
@@ -106,6 +109,9 @@ namespace BAP.VAT
         private readonly Stack<int> _free = new();
         private readonly bool[] _live;
         private int _liveCount;
+        private readonly bool[] _shown;
+        private readonly int[] _shownRigs;
+        private GraphicsBuffer _shownBuffer;
         private GraphicsBuffer _rigBuffer;
         private GraphicsBuffer _clipBuffer;
         private GraphicsBuffer _boneBuffer;
@@ -122,8 +128,8 @@ namespace BAP.VAT
         public int Capacity { get; }
         // Baked rigs' animation, filled by the caller each frame. Custom is the aim target (xyz, world) and weight (w).
         public GPUSkinnerInstance[] Rigs { get; }
-        // Live rigs' skin matrices, rig * BoneCount + bone: bone to world times the skeleton's bind pose. Uploaded whole
-        // each Update while any rig is live; the blend pass then overwrites the baked rigs.
+        // Live rigs' skin matrices, rig * BoneCount + bone: bone to world times the skeleton's bind pose. Each Update
+        // uploads the shown live rigs' ranges.
         public NativeArray<GPUSkinnerBone> LiveBones { get; }
         // Baked rigs' scale per channel of the scale links, 1 by default. Live rigs carry their own scale in LiveBones.
         public Vector4[] Scales { get; }
@@ -133,7 +139,7 @@ namespace BAP.VAT
         {
             _skeleton = skeleton;
             _blendShader = blendShader;
-            _blendKernel = blendShader.FindKernel(GPUSkinner.KERNEL);
+            _blendKernel = blendShader.FindKernel("BlendRigs");
             _aimKernel = blendShader.FindKernel("AimLinks");
             _applyAimKernel = blendShader.FindKernel("ApplyAim");
             _scalePivotsKernel = blendShader.FindKernel("ScalePivots");
@@ -142,6 +148,9 @@ namespace BAP.VAT
             Rigs = new GPUSkinnerInstance[capacity];
             Scales = new Vector4[capacity];
             _live = new bool[capacity];
+            _shown = new bool[capacity];
+            _shownRigs = new int[capacity];
+            _shownBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, sizeof(int));
             LiveBones = new NativeArray<GPUSkinnerBone>(capacity * skeleton.BoneCount, Allocator.Persistent);
 
             for (var i = capacity - 1; i >= 0; i--)
@@ -197,6 +206,7 @@ namespace BAP.VAT
             Rigs[rig].ObjectToWorld = Matrix4x4.identity;
             Scales[rig] = Vector4.one;
             _live[rig] = false;
+            _shown[rig] = true;
             _highWater = Mathf.Max(_highWater, rig + 1);
             return rig;
         }
@@ -206,8 +216,13 @@ namespace BAP.VAT
             SetBaked(rig);
             Rigs[rig].ClearSlots();
             Rigs[rig].Custom = Vector4.zero;
+            _shown[rig] = false;
             _free.Push(rig);
         }
+
+        public void SetShown(int rig, bool shown) => _shown[rig] = shown;
+
+        public bool IsShown(int rig) => _shown[rig];
 
         // The rig's pose comes from LiveBones from now on. A live rig keeps no slots, so the blend pass leaves it alone.
         public void SetLive(int rig)
@@ -245,25 +260,48 @@ namespace BAP.VAT
             }
 
             var boneCount = _skeleton.BoneCount;
+            var shownCount = 0;
+
+            for (var rig = 0; rig < count; rig++)
+            {
+                if (_shown[rig])
+                {
+                    _shownRigs[shownCount++] = rig;
+                }
+            }
 
             if (_liveCount > 0)
             {
-                _boneBuffer.SetData(LiveBones, 0, 0, count * boneCount);
+                UploadShownLiveBones(count, boneCount);
             }
 
+            Shader.SetGlobalBuffer(POOL_BONES, _boneBuffer);
+            Shader.SetGlobalInt(POOL_BONE_COUNT, boneCount);
+
+            if (shownCount == 0)
+            {
+                return;
+            }
+
+            _shownBuffer.SetData(_shownRigs, 0, 0, shownCount);
             _rigBuffer.SetData(Rigs, 0, 0, count);
+            _blendShader.SetBuffer(_blendKernel, SHOWN_RIGS, _shownBuffer);
+            _blendShader.SetBuffer(_aimKernel, SHOWN_RIGS, _shownBuffer);
+            _blendShader.SetBuffer(_applyAimKernel, SHOWN_RIGS, _shownBuffer);
+            _blendShader.SetBuffer(_scalePivotsKernel, SHOWN_RIGS, _shownBuffer);
+            _blendShader.SetBuffer(_applyScaleKernel, SHOWN_RIGS, _shownBuffer);
 
             _blendShader.SetBuffer(_blendKernel, INSTANCE_DATA, _rigBuffer);
             _blendShader.SetBuffer(_blendKernel, CLIP_DATA, _clipBuffer);
             _blendShader.SetBuffer(_blendKernel, BONE_MATRICES, _boneBuffer);
             _blendShader.SetTexture(_blendKernel, TRANSFORM_TEX, _skeleton.TransformTexture);
             _blendShader.SetTexture(_blendKernel, BONE_MASK_TEX, _skeleton.BoneMaskTexture);
-            _blendShader.SetInt(INSTANCE_COUNT, count);
+            _blendShader.SetInt(INSTANCE_COUNT, shownCount);
             _blendShader.SetInt(BONE_COUNT, boneCount);
             _blendShader.SetInt(TRANSFORM_TEX_SIZE, _skeleton.TransformTexture.width);
             _blendShader.SetInt(MASK_TEX_SIZE, _skeleton.BoneMaskTexture.width);
             _blendShader.SetInt(SKIP_UNWEIGHTED, 1);
-            _blendShader.Dispatch(_blendKernel, Groups(count * boneCount), 1, 1);
+            _blendShader.Dispatch(_blendKernel, Groups(shownCount * boneCount), 1, 1);
 
             if (_links.Length > 0)
             {
@@ -272,13 +310,13 @@ namespace BAP.VAT
                 _blendShader.SetBuffer(_aimKernel, BONE_MATRICES, _boneBuffer);
                 _blendShader.SetBuffer(_aimKernel, AIM_LINKS, _linkBuffer);
                 _blendShader.SetBuffer(_aimKernel, AIM_TURNS, _turnBuffer);
-                _blendShader.Dispatch(_aimKernel, Groups(count), 1, 1);
+                _blendShader.Dispatch(_aimKernel, Groups(shownCount), 1, 1);
 
                 _blendShader.SetBuffer(_applyAimKernel, INSTANCE_DATA, _rigBuffer);
                 _blendShader.SetBuffer(_applyAimKernel, BONE_MATRICES, _boneBuffer);
                 _blendShader.SetBuffer(_applyAimKernel, BONE_LINKS, _boneLinkBuffer);
                 _blendShader.SetBuffer(_applyAimKernel, AIM_TURNS, _turnBuffer);
-                _blendShader.Dispatch(_applyAimKernel, Groups(count * boneCount), 1, 1);
+                _blendShader.Dispatch(_applyAimKernel, Groups(shownCount * boneCount), 1, 1);
             }
 
             // After the aim, so a scaled head grows about where it turned to. Pivots first: scaling rewrites the
@@ -290,18 +328,39 @@ namespace BAP.VAT
                 _blendShader.SetBuffer(_scalePivotsKernel, BONE_MATRICES, _boneBuffer);
                 _blendShader.SetBuffer(_scalePivotsKernel, SCALE_LINKS, _scaleLinkBuffer);
                 _blendShader.SetBuffer(_scalePivotsKernel, SCALE_PIVOTS, _scalePivotBuffer);
-                _blendShader.Dispatch(_scalePivotsKernel, Groups(count * _scaleLinks.Length), 1, 1);
+                _blendShader.Dispatch(_scalePivotsKernel, Groups(shownCount * _scaleLinks.Length), 1, 1);
 
                 _blendShader.SetBuffer(_applyScaleKernel, BONE_MATRICES, _boneBuffer);
                 _blendShader.SetBuffer(_applyScaleKernel, RIG_SCALES, _scaleBuffer);
                 _blendShader.SetBuffer(_applyScaleKernel, SCALE_LINKS, _scaleLinkBuffer);
                 _blendShader.SetBuffer(_applyScaleKernel, BONE_SCALE_LINKS, _boneScaleLinkBuffer);
                 _blendShader.SetBuffer(_applyScaleKernel, SCALE_PIVOTS, _scalePivotBuffer);
-                _blendShader.Dispatch(_applyScaleKernel, Groups(count * boneCount), 1, 1);
+                _blendShader.Dispatch(_applyScaleKernel, Groups(shownCount * boneCount), 1, 1);
             }
+        }
 
-            Shader.SetGlobalBuffer(POOL_BONES, _boneBuffer);
-            Shader.SetGlobalInt(POOL_BONE_COUNT, boneCount);
+        // One upload per run of neighbouring shown live rigs: hidden and baked rigs' bones are left as they are.
+        private void UploadShownLiveBones(int count, int boneCount)
+        {
+            var rig = 0;
+
+            while (rig < count)
+            {
+                if (!_live[rig] || !_shown[rig])
+                {
+                    rig++;
+                    continue;
+                }
+
+                var start = rig;
+
+                while (rig < count && _live[rig] && _shown[rig])
+                {
+                    rig++;
+                }
+
+                _boneBuffer.SetData(LiveBones, start * boneCount, start * boneCount, (rig - start) * boneCount);
+            }
         }
 
         // A baked rig's bone to world matrices for the given bones, aim and scale included: the pose the GPU draws, for
@@ -509,6 +568,8 @@ namespace BAP.VAT
             _scaleLinkBuffer?.Release();
             _boneScaleLinkBuffer?.Release();
             _scalePivotBuffer?.Release();
+            _shownBuffer?.Release();
+            _shownBuffer = null;
             _rigBuffer = null;
             _clipBuffer = null;
             _boneBuffer = null;

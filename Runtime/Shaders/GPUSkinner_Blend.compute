@@ -2,13 +2,15 @@
 // results. Dispatched by GPUSkinner.Render:
 //   BlendBones:  one thread per (instance, bone), always.
 //   BlendShapes: one thread per (instance, blend shape), only when the asset baked blend shapes.
-// and by GPUBonePool.Update, where an instance is a rig:
-//   BlendBones:  as above, leaving rigs with no weighted slot alone (their bones are uploaded from the CPU).
-//   AimLinks:    one thread per rig, each aim link's accumulated turn toward the rig's target.
-//   ApplyAim:    one thread per (rig, bone), turns each bone by the deepest aim link above it.
-//   ScalePivots: one thread per (rig, scale link), where the link's bone pivots after the aim.
-//   ApplyScale:  one thread per (rig, bone), scales each bone about the pivot of the scale link above it.
+// and by GPUBonePool.Update, where an instance is a rig and only the rigs listed in shown_rigs are posed:
+//   BlendRigs:   one thread per (shown rig, bone), as BlendBones, leaving rigs with no weighted slot alone (their bones
+//                are uploaded from the CPU).
+//   AimLinks:    one thread per shown rig, each aim link's accumulated turn toward the rig's target.
+//   ApplyAim:    one thread per (shown rig, bone), turns each bone by the deepest aim link above it.
+//   ScalePivots: one thread per (shown rig, scale link), where the link's bone pivots after the aim.
+//   ApplyScale:  one thread per (shown rig, bone), scales each bone about the pivot of the scale link above it.
 #pragma kernel BlendBones
+#pragma kernel BlendRigs
 #pragma kernel BlendShapes
 #pragma kernel AimLinks
 #pragma kernel ApplyAim
@@ -39,6 +41,8 @@ uint shape_weight_tex_size;
 
 // GPUBonePool only
 uint skip_unweighted;
+// The rigs to pose this frame; instance_count is how many
+StructuredBuffer<uint> shown_rigs;
 StructuredBuffer<GPUAimLink> aim_links;
 // Per bone, the deepest aim link it hangs under, or -1
 StructuredBuffer<int> bone_links;
@@ -95,17 +99,8 @@ float GetFrameShapeWeight(uint shape, uint globalFrame)
     return shape_weight_tex.Load(int3(texel % shape_weight_tex_size, texel / shape_weight_tex_size, 0))[index & 3];
 }
 
-[numthreads(64, 1, 1)]
-void BlendBones(uint3 id : SV_DispatchThreadID)
+void BlendBone(uint instanceIndex, uint bone)
 {
-    uint instanceIndex = id.x / bone_count;
-    uint bone = id.x % bone_count;
-
-    if (instanceIndex >= instance_count)
-    {
-        return;
-    }
-
     GPUSkinnerInstance instance = instance_data[instanceIndex];
     float3x4 blended = 0;
     float remaining = 1.0;
@@ -144,6 +139,32 @@ void BlendBones(uint3 id : SV_DispatchThreadID)
     output.row1 = world[1];
     output.row2 = world[2];
     bone_matrices[instanceIndex * bone_count + bone] = output;
+}
+
+[numthreads(64, 1, 1)]
+void BlendBones(uint3 id : SV_DispatchThreadID)
+{
+    uint instanceIndex = id.x / bone_count;
+
+    if (instanceIndex >= instance_count)
+    {
+        return;
+    }
+
+    BlendBone(instanceIndex, id.x % bone_count);
+}
+
+[numthreads(64, 1, 1)]
+void BlendRigs(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = id.x / bone_count;
+
+    if (slot >= instance_count)
+    {
+        return;
+    }
+
+    BlendBone(shown_rigs[slot], id.x % bone_count);
 }
 
 // Same slot blend as BlendBones, but a clip's mask is all or nothing: it either drives the blend shapes or leaves them
@@ -228,12 +249,12 @@ float3x4 TurnAbout(float3 pivot, float3 axis, float angle)
 [numthreads(64, 1, 1)]
 void AimLinks(uint3 id : SV_DispatchThreadID)
 {
-    uint rig = id.x;
-
-    if (rig >= instance_count)
+    if (id.x >= instance_count)
     {
         return;
     }
+
+    uint rig = shown_rigs[id.x];
 
     float4 aim = instance_data[rig].custom;
     float3x4 turn = float3x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0);
@@ -266,13 +287,16 @@ void AimLinks(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void ApplyAim(uint3 id : SV_DispatchThreadID)
 {
-    uint rig = id.x / bone_count;
+    uint slot = id.x / bone_count;
     uint bone = id.x % bone_count;
 
-    if (rig >= instance_count)
+    if (slot >= instance_count)
     {
         return;
     }
+
+    uint rig = shown_rigs[slot];
+    uint index = rig * bone_count + bone;
 
     int link = bone_links[bone];
 
@@ -283,7 +307,7 @@ void ApplyAim(uint3 id : SV_DispatchThreadID)
 
     GPUSkinnerBone t = aim_turns[rig * aim_link_count + link];
     float3x4 turn = float3x4(t.row0, t.row1, t.row2);
-    StoreBone(bone_matrices, id.x, Then(turn, LoadBone(id.x)));
+    StoreBone(bone_matrices, index, Then(turn, LoadBone(index)));
 }
 
 struct GPUScaleLink
@@ -306,28 +330,32 @@ uint scale_link_count;
 [numthreads(64, 1, 1)]
 void ScalePivots(uint3 id : SV_DispatchThreadID)
 {
-    uint rig = id.x / scale_link_count;
+    uint slot = id.x / scale_link_count;
     uint link = id.x % scale_link_count;
 
-    if (rig >= instance_count)
+    if (slot >= instance_count)
     {
         return;
     }
 
+    uint rig = shown_rigs[slot];
     GPUScaleLink l = scale_links[link];
-    scale_pivots[id.x] = float4(mul(LoadBone(rig * bone_count + l.bone), float4(l.pivotRest.xyz, 1.0)), 1.0);
+    scale_pivots[rig * scale_link_count + link] = float4(mul(LoadBone(rig * bone_count + l.bone), float4(l.pivotRest.xyz, 1.0)), 1.0);
 }
 
 [numthreads(64, 1, 1)]
 void ApplyScale(uint3 id : SV_DispatchThreadID)
 {
-    uint rig = id.x / bone_count;
+    uint slot = id.x / bone_count;
     uint bone = id.x % bone_count;
 
-    if (rig >= instance_count)
+    if (slot >= instance_count)
     {
         return;
     }
+
+    uint rig = shown_rigs[slot];
+    uint index = rig * bone_count + bone;
 
     int link = bone_scale_links[bone];
 
@@ -345,9 +373,9 @@ void ApplyScale(uint3 id : SV_DispatchThreadID)
 
     // Uniform scale about the pivot: s * m, then move the translation so the pivot stays put
     float3 pivot = scale_pivots[rig * scale_link_count + link].xyz;
-    float3x4 m = LoadBone(id.x) * scale;
+    float3x4 m = LoadBone(index) * scale;
     m[0].w += (1.0 - scale) * pivot.x;
     m[1].w += (1.0 - scale) * pivot.y;
     m[2].w += (1.0 - scale) * pivot.z;
-    StoreBone(bone_matrices, id.x, m);
+    StoreBone(bone_matrices, index, m);
 }
