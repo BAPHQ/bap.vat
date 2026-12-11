@@ -212,10 +212,33 @@ namespace BAP.VAT
         }
 
         // One bone of SampleBones
-        public Matrix4x4 SampleBone(in GPUSkinnerInstance instance, int bone)
+        public Matrix4x4 SampleBone(in GPUSkinnerInstance instance, int bone) => Sampler().SampleBone(instance, bone);
+
+        // Samples bones from the baked textures' pixels, fetched once. Use one for a batch of samples and drop it:
+        // the pixels it holds are only good until the textures change or play mode does.
+        public BoneSampler Sampler() => new BoneSampler(this);
+
+        public readonly struct BoneSampler
         {
-            var transforms = _transformTexture.GetPixelData<Color>(0);
-            var masks = _boneMaskTexture.GetPixelData<Color>(0);
+            private readonly BakedGPUAnimation _bake;
+            private readonly NativeArray<Color> _transforms;
+            private readonly NativeArray<Color> _masks;
+            private readonly int _width;
+
+            public BoneSampler(BakedGPUAnimation bake)
+            {
+                _bake = bake;
+                _transforms = bake._transformTexture.GetPixelData<Color>(0);
+                _masks = bake._boneMaskTexture.GetPixelData<Color>(0);
+                _width = bake._transformTexture.width;
+            }
+
+            public Matrix4x4 SampleBone(in GPUSkinnerInstance instance, int bone) =>
+                _bake.SampleBone(_transforms, _masks, _width, instance, bone);
+        }
+
+        private Matrix4x4 SampleBone(NativeArray<Color> transforms, NativeArray<Color> masks, int width, in GPUSkinnerInstance instance, int bone)
+        {
             Vector4 row0 = default, row1 = default, row2 = default;
             var remaining = 1f;
 
@@ -235,7 +258,7 @@ namespace BAP.VAT
 
                 if (w > 0.001f)
                 {
-                    AddClipMatrix(transforms, bone, clip, time, w, ref row0, ref row1, ref row2);
+                    AddClipMatrix(transforms, width, bone, clip, time, w, ref row0, ref row1, ref row2);
                 }
 
                 remaining *= 1f - influence;
@@ -315,6 +338,7 @@ namespace BAP.VAT
         // GetBoneMatrix, at the weight
         private void AddClipMatrix(
             NativeArray<Color> transforms,
+            int width,
             int bone,
             int clip,
             float time,
@@ -324,20 +348,20 @@ namespace BAP.VAT
             ref Vector4 row2)
         {
             GetFramePair(_clipMetaData[clip], time, out var frameA, out var frameB, out var t);
-            AddFrameRows(transforms, frameA * _boneCount + bone, weight * (1f - t), ref row0, ref row1, ref row2);
-            AddFrameRows(transforms, frameB * _boneCount + bone, weight * t, ref row0, ref row1, ref row2);
+            AddFrameRows(transforms, width, frameA * _boneCount + bone, weight * (1f - t), ref row0, ref row1, ref row2);
+            AddFrameRows(transforms, width, frameB * _boneCount + bone, weight * t, ref row0, ref row1, ref row2);
         }
 
         // Three rows of texels per baked matrix: its affine part (the bottom row is always 0 0 0 1)
-        private void AddFrameRows(
+        private static void AddFrameRows(
             NativeArray<Color> transforms,
+            int size,
             int matrixIndex,
             float weight,
             ref Vector4 row0,
             ref Vector4 row1,
             ref Vector4 row2)
         {
-            var size = _transformTexture.width;
             var pixel = matrixIndex / size * 3 * size + matrixIndex % size;
             row0 += (Vector4) transforms[pixel] * weight;
             row1 += (Vector4) transforms[pixel + size] * weight;

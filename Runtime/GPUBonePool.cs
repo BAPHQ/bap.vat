@@ -95,6 +95,13 @@ namespace BAP.VAT
         private readonly GPUScaleLink[] _scaleLinks;
         private readonly int[] _boneScaleLinks;
         private readonly Matrix4x4[] _turnScratch;
+        private readonly Matrix4x4[] _inverseBindPoses;
+
+        // Bones sampled during one CPU sample call, so the aim, the bone and its scale pivot share one sample each
+        private readonly Matrix4x4[] _sampleCache;
+        private readonly int[] _sampleStamps;
+        private int _sampleStamp;
+        private BakedGPUAnimation.BoneSampler _sampler;
         private readonly Stack<int> _free = new();
         private readonly bool[] _live;
         private int _liveCount;
@@ -162,6 +169,14 @@ namespace BAP.VAT
             _boneLinkBuffer.SetData(_boneLinks);
             _turnBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Mathf.Max(capacity * _links.Length, 1), BONE_STRIDE);
             _turnScratch = new Matrix4x4[_links.Length];
+            _inverseBindPoses = new Matrix4x4[skeleton.BindPoses.Length];
+            for (var k = 0; k < _inverseBindPoses.Length; k++)
+            {
+                _inverseBindPoses[k] = skeleton.BindPoses[k].inverse;
+            }
+
+            _sampleCache = new Matrix4x4[skeleton.BindPoses.Length];
+            _sampleStamps = new int[skeleton.BindPoses.Length];
 
             _scaleLinks = ResolveScaleLinks(skeleton, scaleLinks);
             _boneScaleLinks = ScaleLinkPerBone(skeleton, _scaleLinks);
@@ -292,6 +307,8 @@ namespace BAP.VAT
         // attaching things to bones. Reads the baked textures on the CPU.
         public void SampleBonesToWorld(int rig, int[] bones, Matrix4x4[] boneToWorld)
         {
+            _sampleStamp++;
+            _sampler = _skeleton.Sampler();
             var turns = AimTurns(rig);
 
             for (var i = 0; i < bones.Length; i++)
@@ -308,15 +325,26 @@ namespace BAP.VAT
                     skin = Matrix4x4.Translate(pivot) * Matrix4x4.Scale(Vector3.one * scale) * Matrix4x4.Translate(-pivot) * skin;
                 }
 
-                boneToWorld[i] = skin * _skeleton.BindPoses[bone].inverse;
+                boneToWorld[i] = skin * _inverseBindPoses[bone];
             }
         }
 
         private Matrix4x4 AimedSkin(int rig, int bone, Matrix4x4[] turns)
         {
-            var skin = _skeleton.SampleBone(Rigs[rig], bone);
+            var skin = SampleOnce(rig, bone);
             var link = _boneLinks[bone];
             return link >= 0 ? turns[link] * skin : skin;
+        }
+
+        private Matrix4x4 SampleOnce(int rig, int bone)
+        {
+            if (_sampleStamps[bone] != _sampleStamp)
+            {
+                _sampleStamps[bone] = _sampleStamp;
+                _sampleCache[bone] = _sampler.SampleBone(Rigs[rig], bone);
+            }
+
+            return _sampleCache[bone];
         }
 
         // The CPU side of AimLinks for one rig, into a scratch array reused by every call
@@ -331,7 +359,7 @@ namespace BAP.VAT
                 if (aim.w > 0f)
                 {
                     var link = _links[k];
-                    var bone = turn * _skeleton.SampleBone(Rigs[rig], (int)link.Bone);
+                    var bone = turn * SampleOnce(rig, (int)link.Bone);
                     var pivot = bone.MultiplyPoint3x4(link.PivotRest);
                     var forward = bone.MultiplyVector(Vector3.forward).normalized;
                     var wanted = ((Vector3)aim - pivot).normalized;
