@@ -724,6 +724,23 @@ namespace BAP.VAT
             maskTexture.Apply();
 
             var clipsLength = _configs.Length;
+
+            // Checked before anything is sampled, so an overflowing bake leaves the asset as it was
+            var framesNeeded = 0;
+            foreach (var config in _configs)
+            {
+                framesNeeded += Mathf.CeilToInt(config.Clip.length * _frameRate);
+            }
+
+            // Matrices fill the texture in bands three rows tall, one matrix per column
+            var matricesNeeded = framesNeeded * _boneCount;
+            var matricesAvailable = _transformTextureSize / 3 * _transformTextureSize;
+
+            if (matricesNeeded > matricesAvailable)
+            {
+                throw new InvalidOperationException($"Transform texture overflow - {matricesAvailable}/{matricesNeeded} matrices; raise the transform texture size.");
+            }
+
             var clipData = new Matrix4x4[clipsLength][,];
             _clipMetaData = new ClipMetaData[clipsLength];
 
@@ -771,16 +788,6 @@ namespace BAP.VAT
                 {
                     MirrorFrames(clipData[i], MirrorPartners(bones));
                 }
-            }
-
-            // Matrices fill the texture in bands three rows tall, one matrix per column
-            var matricesNeeded = totalFrameCount * _boneCount;
-            var matricesAvailable = _transformTextureSize / 3 * _transformTextureSize;
-
-            if (matricesNeeded > matricesAvailable)
-            {
-                Debug.LogError($"Transform texture overflow - {matricesAvailable}/{matricesNeeded} matrices");
-                return false;
             }
 
             transformTexture = NewDataTexture(_transformTextureSize);
