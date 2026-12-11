@@ -15,7 +15,7 @@ namespace BAP.VAT
     //   live:  SetLive(rig) marks it as posed from the CPU (an Animator with IK, say): the caller writes its skin matrices
 //          into LiveBones (from a transform job, say) and the blend pass leaves it.
     // Call Update once a frame after the rigs are filled and before anything draws.
-    public sealed class GPUBonePool : IDisposable
+    public sealed partial class GPUBonePool : IDisposable
     {
         private const int THREAD_GROUP_SIZE = 64;
         private const int CLIP_STRIDE = 16;
@@ -492,6 +492,8 @@ namespace BAP.VAT
 
         public void Dispose()
         {
+            DisposeBatch();
+
             if (LiveBones.IsCreated)
             {
                 LiveBones.Dispose();

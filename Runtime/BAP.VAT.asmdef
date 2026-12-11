@@ -1,7 +1,11 @@
 {
     "name": "BAP.VAT",
     "rootNamespace": "BAP.VAT",
-    "references": [],
+    "references": [
+        "Unity.Burst",
+        "Unity.Collections",
+        "Unity.Mathematics"
+    ],
     "includePlatforms": [],
     "excludePlatforms": [],
     "allowUnsafeCode": false,

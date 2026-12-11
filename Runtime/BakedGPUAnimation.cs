@@ -227,6 +227,13 @@ namespace BAP.VAT
         // Whether the bone's frames are kept as plain rows (_cpuBoneNames)
         public bool HasCpuRows(int bone) => bone < _cpuBoneSlots.Length && _cpuBoneSlots[bone] >= 0;
 
+        // The plain rows as SampleCpuBone reads them, for GPUBonePool's Burst batch
+        internal Vector4[] CpuRows => _cpuRows;
+        internal float[] CpuMasks => _cpuMasks;
+        internal int CpuFrameCount => _cpuFrameCount;
+        internal int CpuBoneCount => _cpuBoneNames.Length;
+        internal int CpuBoneSlot(int bone) => _cpuBoneSlots[bone];
+
         // SampleBone from the plain rows, for a bone with HasCpuRows
         public Matrix4x4 SampleCpuBone(in GPUSkinnerInstance instance, int bone)
         {
